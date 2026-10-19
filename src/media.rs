@@ -124,7 +124,8 @@ mod windows_media {
             "stopped"
         };
         let (position, length) = timeline(session, state == "playing")?;
-        let can_seek = info.Controls()?.IsPlaybackPositionEnabled()? && length > 0;
+        let controls = info.Controls()?;
+        let can_seek = controls.IsPlaybackPositionEnabled()? && length > 0;
         let properties = session.TryGetMediaPropertiesAsync()?.join()?;
         let title = properties.Title()?.to_string();
         let artist = properties.Artist()?.to_string();
@@ -137,7 +138,12 @@ mod windows_media {
             "volume": null,
             "title": title,
             "source": app_name(&session.SourceAppUserModelId()?.to_string()),
-            "can": {"seek": can_seek, "volume": false},
+            "can": {
+                "seek": can_seek,
+                "volume": false,
+                "next": controls.IsNextEnabled()?,
+                "prev": controls.IsPreviousEnabled()?,
+            },
         }))
     }
 
@@ -176,6 +182,8 @@ mod windows_media {
                     session.TryPauseAsync()?.join()
                 }
             })(),
+            "next" => session.TrySkipNextAsync().and_then(|operation| operation.join()),
+            "prev" => session.TrySkipPreviousAsync().and_then(|operation| operation.join()),
             _ => match seek_seconds(action) {
                 Some(seconds) => seek(&session, seconds),
                 None => return json!({"ok": false, "error": "action_unsupported"}),

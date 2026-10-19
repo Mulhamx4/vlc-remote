@@ -1,6 +1,6 @@
 [package]
 name = "vlc-remote"
-version = "0.4.0"
+version = "0.7.0"
 edition = "2024"
 description = "A tiny web page that lets friends play / pause / seek the VLC on this PC"
 
@@ -23,6 +23,7 @@ wry = "0.57.0"
 # attaching to the console in --headless mode.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_JobObjects",

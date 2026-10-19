@@ -10,7 +10,7 @@ mod media;
 mod remote;
 
 use std::env;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::sync::Arc;
 
 use remote::{Player, VlcLaunch};
@@ -104,20 +104,24 @@ fn describe(outcome: &VlcLaunch) -> String {
     }
 }
 
+/// The tunnel in console mode: the friends link and tunnel problems are printed.
+fn console_tunnel(config: &remote::Config) -> Option<std::process::Child> {
+    remote::start_tunnel(
+        config.port,
+        &config.access_key,
+        |link| {
+            println!("\nFriends link:  {link}\n");
+            if remote::copy_to_clipboard(&link) {
+                println!("(The link was copied to the clipboard.)");
+            }
+        },
+        || println!("The tunnel stopped, so the public link no longer works. Restart to get a new one."),
+    )
+}
+
 fn run_headless(options: &Options) -> Result<(), String> {
     let path = remote::config_path();
-    let mut config = remote::load_config(&path)?;
-    if config.vlc_password.is_empty() {
-        print!("Choose a password for VLC's web interface (letters and digits): ");
-        io::stdout().flush().ok();
-        let mut line = String::new();
-        io::stdin().read_line(&mut line).map_err(|error| error.to_string())?;
-        config.vlc_password = line.trim().to_string();
-        if config.vlc_password.is_empty() {
-            return Err("A password is needed for VLC's web interface.".into());
-        }
-        remote::save_config(&path, &config)?;
-    }
+    let config = remote::load_config(&path)?;
     let server = remote::bind(&config).map_err(|error| error.to_string())?;
     println!("VLC Remote is running at http://{}:{}", config.host, config.port);
     println!("Access key: {}", config.access_key);
@@ -133,17 +137,17 @@ fn run_headless(options: &Options) -> Result<(), String> {
     let _tunnel = if options.no_tunnel {
         None
     } else {
-        let tunnel = remote::start_tunnel(
-            config.port,
-            &config.access_key,
-            |link| {
-                println!("\nFriends link:  {link}\n");
-                if remote::copy_to_clipboard(&link) {
-                    println!("(The link was copied to the clipboard.)");
+        let mut tunnel = console_tunnel(&config);
+        if tunnel.is_none() && cfg!(windows) {
+            println!("cloudflared was not found; downloading it from Cloudflare (about 50 MB)...");
+            match remote::install_cloudflared(|_| {}) {
+                Ok(path) => {
+                    println!("Installed {}", path.display());
+                    tunnel = console_tunnel(&config);
                 }
-            },
-            || println!("The tunnel stopped, so the public link no longer works. Restart to get a new one."),
-        );
+                Err(detail) => println!("Could not install cloudflared: {detail}"),
+            }
+        }
         if tunnel.is_none() {
             println!("cloudflared was not found, so there is no public link. Install it: {}", remote::install_hint());
         }

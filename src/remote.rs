@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,6 +25,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use crate::media;
 
 const PAGE: &str = include_str!("../index.html");
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
 /// What the page may ask for -> VLC web-interface query. Nothing else is forwarded.
 const ACTIONS: &[(&str, &[(&str, &str)])] = &[
@@ -33,7 +35,11 @@ const ACTIONS: &[(&str, &[(&str, &str)])] = &[
     ("back10", &[("command", "seek"), ("val", "-10S")]),
     ("fwd10", &[("command", "seek"), ("val", "+10S")]),
     ("fwd60", &[("command", "seek"), ("val", "+60S")]),
+    ("next", &[("command", "pl_next")]),
+    ("prev", &[("command", "pl_previous")]),
 ];
+/// Skipping through a playlist; only allowed when the host turns it on (`allow_tracks`).
+const TRACK_ACTIONS: &[&str] = &["next", "prev"];
 /// VLC's volume scale is 0..512 where 256 is 100%; never let the page go above 100%.
 const VOLUME_STEPS: &[(&str, i64)] = &[("vol_up", 20), ("vol_down", -20)];
 const VOLUME_MAX: i64 = 256;
@@ -48,9 +54,9 @@ static STARTED_VLC: Mutex<Option<Child>> = Mutex::new(None);
 #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Player {
-    #[default]
     Vlc,
     /// Whatever plays in the system's media overlay (YouTube in a browser, Spotify, ...).
+    #[default]
     System,
 }
 
@@ -60,6 +66,18 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub player: Player,
+    /// The window's Mica background: null = automatic (on, unless Windhawk is found, since
+    /// some of its mods stop Mica from drawing and leave light text on a white window), or the
+    /// host's own choice from Settings, which then sticks.
+    pub mica: Option<bool>,
+    /// The main window's last size (logical pixels); it always opens centered.
+    pub window_width: f64,
+    pub window_height: f64,
+    /// "auto" (the system's language), "ar" or "en".
+    pub language: String,
+    /// Whether friends may skip to the next / previous item (playlists). Off unless the host
+    /// turns it on.
+    pub allow_tracks: bool,
     pub vlc_url: String,
     pub vlc_password: String,
     pub vlc_path: String,
@@ -72,6 +90,11 @@ impl Default for Config {
             host: "127.0.0.1".into(),
             port: 8765,
             player: Player::default(),
+            mica: None,
+            window_width: 460.0,
+            window_height: 700.0,
+            language: "auto".into(),
+            allow_tracks: false,
             vlc_url: "http://127.0.0.1:8090".into(),
             vlc_password: String::new(),
             vlc_path: default_vlc_path().into(),
@@ -117,8 +140,15 @@ pub fn config_path() -> PathBuf {
         .join("config.json")
 }
 
-/// Reads the settings file, creating it (and the access key) when missing. The VLC
-/// password may still be empty: each front-end asks for it in its own way.
+fn random_token() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|error| format!("Could not create a random key: {error}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Reads the settings file, creating it when missing. The access key and the VLC password
+/// are generated when empty: the password only links this app to the VLC it starts, so
+/// nobody has to choose or type it.
 pub fn load_config(path: &Path) -> Result<Config, String> {
     let existed = path.exists();
     let mut config: Config = if existed {
@@ -129,13 +159,16 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     } else {
         Config::default()
     };
-    if config.access_key.is_empty() || !existed {
-        if config.access_key.is_empty() {
-            let mut bytes = [0u8; 16];
-            getrandom::getrandom(&mut bytes)
-                .map_err(|error| format!("Could not create an access key: {error}"))?;
-            config.access_key = URL_SAFE_NO_PAD.encode(bytes);
-        }
+    let mut changed = !existed;
+    if config.access_key.is_empty() {
+        config.access_key = random_token()?;
+        changed = true;
+    }
+    if config.vlc_password.is_empty() {
+        config.vlc_password = random_token()?;
+        changed = true;
+    }
+    if changed {
         save_config(path, &config)?;
     }
     Ok(config)
@@ -204,7 +237,7 @@ pub fn vlc_status(config: &Config, params: &[(&str, &str)]) -> Value {
         "volume": data["volume"].clone(),
         "title": title,
         "source": "VLC",
-        "can": {"seek": true, "volume": true},
+        "can": {"seek": true, "volume": true, "next": true, "prev": true},
     })
 }
 
@@ -276,6 +309,7 @@ fn page() -> Reply {
 pub struct Remote {
     config: Config,
     player: Mutex<Player>,
+    allow_tracks: AtomicBool,
     last: Mutex<Option<Value>>,
     on_action: Box<dyn Fn(&str, &str) + Send + Sync>,
 }
@@ -284,7 +318,8 @@ impl Remote {
     /// `on_action(who, action)` runs after each action the page triggers successfully.
     pub fn new(config: Config, on_action: impl Fn(&str, &str) + Send + Sync + 'static) -> Self {
         let player = Mutex::new(config.player);
-        Self { config, player, last: Mutex::new(None), on_action: Box::new(on_action) }
+        let allow_tracks = AtomicBool::new(config.allow_tracks);
+        Self { config, player, allow_tracks, last: Mutex::new(None), on_action: Box::new(on_action) }
     }
 
     pub fn player(&self) -> Player {
@@ -293,6 +328,14 @@ impl Remote {
 
     pub fn set_player(&self, player: Player) {
         *self.player.lock().unwrap() = player;
+    }
+
+    pub fn allow_tracks(&self) -> bool {
+        self.allow_tracks.load(Ordering::SeqCst)
+    }
+
+    pub fn set_allow_tracks(&self, allow: bool) {
+        self.allow_tracks.store(allow, Ordering::SeqCst);
     }
 
     /// The status of whichever player the page controls right now.
@@ -306,6 +349,7 @@ impl Remote {
     /// Adds what every reply to the page carries: the player in use and the last action.
     fn annotated(&self, mut status: Value) -> Value {
         status["player"] = json!(self.player());
+        status["tracks"] = json!(self.allow_tracks());
         status["last"] = self.last.lock().unwrap().clone().unwrap_or(Value::Null);
         status
     }
@@ -321,6 +365,9 @@ impl Remote {
         let who = clean_name(header_value(request, "X-Name"));
         if who.is_empty() {
             return json_response(400, json!({"ok": false, "error": "name_required"}));
+        }
+        if TRACK_ACTIONS.contains(&action) && !self.allow_tracks() {
+            return json_response(403, json!({"ok": false, "error": "tracks_disabled"}));
         }
         let status = if self.player() == Player::System {
             media::act(action)
@@ -355,6 +402,10 @@ impl Remote {
         let unauthorized = || json_response(401, json!({"ok": false, "error": "unauthorized"}));
         let response = match (request.method(), route.as_str()) {
             (Method::Get, "/" | "/index.html") => page(),
+            // Artwork for the lock screen / notification media controls on the friends' devices.
+            (Method::Get, "/icon.png") => Response::from_data(ICON_PNG)
+                .with_header(header("Content-Type", "image/png"))
+                .with_header(header("Cache-Control", "max-age=86400")),
             (Method::Get, "/api/status") if !authorized => unauthorized(),
             (Method::Get, "/api/status") => json_response(200, self.annotated(self.status())),
             (Method::Post, _) if !authorized => unauthorized(),
@@ -411,8 +462,34 @@ pub enum VlcLaunch {
     NotAnswering,
 }
 
+pub fn vlc_installed(config: &Config) -> bool {
+    find_vlc(config).is_some()
+}
+
+/// Installs VLC with winget (VLC's installer asks Windows for admin approval). It counts as
+/// done once VLC can be found, which also covers winget saying it was already installed.
+#[cfg(windows)]
+pub fn install_vlc(config: &Config) -> Result<(), String> {
+    let status = hidden(
+        Command::new("winget")
+            .args(["install", "--id", "VideoLAN.VLC", "--exact", "--silent"])
+            .args(["--accept-package-agreements", "--accept-source-agreements"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .status()
+    .map_err(|_| "winget is not available".to_string())?;
+    if vlc_installed(config) { Ok(()) } else { Err(format!("winget finished with {status}")) }
+}
+
+#[cfg(not(windows))]
+pub fn install_vlc(_config: &Config) -> Result<(), String> {
+    Err("install VLC from https://www.videolan.org".into())
+}
+
 fn find_vlc(config: &Config) -> Option<PathBuf> {
-    let mut candidates = vec![PathBuf::from(&config.vlc_path)];
+    let mut candidates = vec![PathBuf::from(&config.vlc_path), PathBuf::from(default_vlc_path())];
     if cfg!(windows) {
         candidates.push(r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe".into());
     }
@@ -539,6 +616,20 @@ fn ask_to_close(pid: u32) {
     let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
 }
 
+/// Whether a program with this exe name is running (Windows' tasklist; exe names are not
+/// translated, so the check works in any Windows language).
+#[cfg(windows)]
+pub fn process_running(exe: &str) -> bool {
+    hidden(
+        Command::new("tasklist")
+            .args(["/FI", &format!("IMAGENAME eq {exe}"), "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .output()
+    .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).to_lowercase().contains(&exe.to_lowercase()))
+}
+
 /// Console helpers (cloudflared, clip, cmd) would otherwise flash a black window next to the app.
 fn hidden(command: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -615,6 +706,104 @@ pub fn install_hint() -> &'static str {
     }
 }
 
+/// Where the app keeps the cloudflared it downloads: next to the settings file.
+fn local_cloudflared() -> PathBuf {
+    config_path().with_file_name(if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" })
+}
+
+/// cloudflared on PATH, the one the app downloaded, or where its installers put it. (Apps
+/// opened from Finder do not get the shell's PATH, hence the Homebrew folders.)
+fn find_cloudflared() -> Option<PathBuf> {
+    let program = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
+    let mut candidates: Vec<PathBuf> =
+        env::var_os("PATH").iter().flat_map(env::split_paths).map(|dir| dir.join(program)).collect();
+    candidates.push(local_cloudflared());
+    if cfg!(windows) {
+        candidates.push(r"C:\Program Files (x86)\cloudflared\cloudflared.exe".into());
+        candidates.push(r"C:\Program Files\cloudflared\cloudflared.exe".into());
+    } else {
+        candidates.push("/opt/homebrew/bin/cloudflared".into());
+        candidates.push("/usr/local/bin/cloudflared".into());
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// Downloads cloudflared from Cloudflare's GitHub releases into the settings folder (no
+/// installer, no admin rights) and keeps it only if Windows confirms it is signed by
+/// Cloudflare. `progress(megabytes)` is called every half second while it downloads.
+#[cfg(windows)]
+pub fn install_cloudflared(progress: impl Fn(u64)) -> Result<PathBuf, String> {
+    const URL: &str = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe";
+    let target = local_cloudflared();
+    let partial = target.with_extension("download");
+    if let Some(dir) = target.parent() {
+        fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    }
+    // curl.exe ships with Windows 10 (1803+) and 11.
+    let mut curl = hidden(
+        Command::new("curl.exe")
+            .args(["--location", "--fail", "--silent", "--show-error", "--output"])
+            .arg(&partial)
+            .arg(URL)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped()),
+    )
+    .spawn()
+    .map_err(|error| format!("curl.exe: {error}"))?;
+    let finished = loop {
+        if let Some(status) = curl.try_wait().map_err(|error| error.to_string())? {
+            break status;
+        }
+        progress(fs::metadata(&partial).map(|meta| meta.len() / 1_000_000).unwrap_or(0));
+        thread::sleep(Duration::from_millis(500));
+    };
+    if !finished.success() {
+        let mut detail = String::new();
+        if let Some(mut stderr) = curl.stderr.take() {
+            let _ = io::Read::read_to_string(&mut stderr, &mut detail);
+        }
+        let _ = fs::remove_file(&partial);
+        return Err(format!("download failed: {}", detail.trim()));
+    }
+    if !signed_by_cloudflare(&partial) {
+        let _ = fs::remove_file(&partial);
+        return Err("the downloaded file is not signed by Cloudflare, so it was deleted".into());
+    }
+    let _ = fs::remove_file(&target);
+    fs::rename(&partial, &target).map_err(|error| format!("{}: {error}", target.display()))?;
+    Ok(target)
+}
+
+#[cfg(not(windows))]
+pub fn install_cloudflared(_progress: impl Fn(u64)) -> Result<PathBuf, String> {
+    Err(format!("install it with: {}", install_hint()))
+}
+
+/// Asks Windows (Authenticode, via PowerShell) whether the file carries a valid signature from
+/// "Cloudflare, Inc.". The script goes base64-encoded and the path through an environment
+/// variable, so nothing needs quoting.
+#[cfg(windows)]
+fn signed_by_cloudflare(file: &Path) -> bool {
+    const SCRIPT: &str = "$s = Get-AuthenticodeSignature -LiteralPath $env:VLC_REMOTE_CHECK\n\
+        if ($s.Status -eq 'Valid' -and $s.SignerCertificate.GetNameInfo('SimpleName', $false) -eq 'Cloudflare, Inc.') { exit 0 }\n\
+        exit 1";
+    let utf16: Vec<u8> = SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    hidden(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &STANDARD.encode(utf16)])
+            .env("VLC_REMOTE_CHECK", file)
+            // Started from PowerShell 7, the child would inherit its module paths and fail to
+            // load Get-AuthenticodeSignature; without the variable it uses its own defaults.
+            .env_remove("PSModulePath")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .status()
+    .is_ok_and(|status| status.success())
+}
+
 /// Runs a Cloudflare quick tunnel to the page. `on_link` gets the full friends link once the
 /// tunnel is up and `on_closed` runs if cloudflared stops. None means cloudflared is missing.
 pub fn start_tunnel(
@@ -624,7 +813,7 @@ pub fn start_tunnel(
     on_closed: impl FnOnce() + Send + 'static,
 ) -> Option<Child> {
     let mut child = hidden(
-        Command::new("cloudflared")
+        Command::new(find_cloudflared()?)
             .args(["tunnel", "--url", &format!("http://127.0.0.1:{port}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -752,6 +941,18 @@ mod tests {
         assert!(!keys_match("abc124", "abc123"));
         assert!(!keys_match("abc", "abc123"));
         assert!(!keys_match("", "abc123"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_files_signed_by_cloudflare_pass() {
+        // Unsigned (this test binary) and validly signed by someone else (Microsoft) both fail.
+        assert!(!signed_by_cloudflare(&env::current_exe().unwrap()));
+        assert!(!signed_by_cloudflare(Path::new(r"C:\Windows\System32\curl.exe")));
+        let installed = Path::new(r"C:\Program Files (x86)\cloudflared\cloudflared.exe");
+        if installed.is_file() {
+            assert!(signed_by_cloudflare(installed));
+        }
     }
 
     #[test]

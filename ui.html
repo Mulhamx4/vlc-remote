@@ -4,8 +4,7 @@
 <meta charset="utf-8">
 <title>VLC Remote</title>
 <style>
-/* Fluent (Windows 11) tokens. The page sits on the window's Mica backdrop, so cards are
-   translucent layers rather than solid colors. */
+/* Fluent (Windows 11) tokens. */
 :root {
   color-scheme: light dark;
   --text: #1a1a1a;
@@ -26,6 +25,7 @@
   --warn-bg: #fff4ce;
   --err: #c42b1c;
   --err-bg: #fde7e9;
+  --scroll: rgba(0, 0, 0, 0.35);
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -47,10 +47,16 @@
     --warn-bg: #433519;
     --err: #ff99a4;
     --err-bg: #442726;
+    --scroll: rgba(255, 255, 255, 0.3);
   }
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; min-height: 100%; overflow-x: hidden; }
+/* A solid background unless the window really has Mica behind it (the "mica" class), so the
+   text stays readable when something stops Mica from drawing. */
+html { background: var(--solid); scrollbar-color: var(--scroll) transparent; }
+html.mica { background: transparent; }
+html, .log { scrollbar-width: thin; }
 body {
   background: transparent;
   color: var(--text);
@@ -59,14 +65,12 @@ body {
   -webkit-user-select: none;
   cursor: default;
 }
-.no-mica body { background: var(--solid); }
 [data-platform="macos"] body { font-family: -apple-system, system-ui, sans-serif; }
 [data-platform="linux"] body { font-family: Cantarell, "Noto Sans", "Noto Sans Arabic", system-ui, sans-serif; }
 
 /* minmax(0, 1fr): a grid column may shrink below its content's width, so a long link gets an
    ellipsis instead of stretching the card past the window. */
 main { padding: 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
-#content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 h1 { margin: 0; display: flex; align-items: center; gap: 10px; font: 600 20px/28px "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
 .logo { width: 24px; height: 24px; flex: none; fill: #ff8800; }
@@ -86,7 +90,7 @@ h1 { margin: 0; display: flex; align-items: center; gap: 10px; font: 600 20px/28
 }
 .card h2 { margin: 0; font-size: 14px; font-weight: 600; }
 .muted { color: var(--text-2); font-size: 12px; line-height: 16px; margin: 0; }
-.row { display: flex; gap: 8px; align-items: center; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .grow { flex: 1; min-width: 0; }
 
 button {
@@ -104,13 +108,13 @@ button {
 button:hover { background: var(--control-hover); }
 button:active { opacity: 0.78; }
 button:disabled { opacity: 0.45; }
-button:focus-visible, input:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
+button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
 button.accent { background: var(--accent); border-color: transparent; color: var(--on-accent); }
 button.accent:hover { background: var(--accent-hover); }
 button.subtle { background: transparent; border-color: transparent; }
 button.subtle:hover { background: var(--control); }
 
-input {
+input[type="text"], input[type="password"] {
   font: inherit;
   color: var(--text);
   background: var(--control);
@@ -119,11 +123,41 @@ input {
   border-radius: 4px;
   min-height: 32px;
   padding: 4px 10px;
-  width: 100%;
   user-select: text;
   -webkit-user-select: text;
 }
-input:focus { outline: none; border-bottom: 2px solid var(--accent); }
+input[type="text"]:focus, input[type="password"]:focus { outline: none; border-bottom: 2px solid var(--accent); }
+
+/* Fluent toggle switch. inset-inline-start moves the knob the right way in both directions. */
+.switch {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 20px;
+  margin: 0;
+  border: 1px solid var(--text-2);
+  border-radius: 10px;
+  background: transparent;
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  inset-inline-start: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--text-2);
+  transition: inset-inline-start 0.15s;
+}
+.switch:checked { background: var(--accent); border-color: var(--accent); }
+.switch:checked::after { inset-inline-start: 23px; background: var(--on-accent); }
+.setting { display: flex; gap: 12px; align-items: center; }
+.setting b { display: block; font-weight: 600; }
+.setting .muted { display: block; margin-top: 2px; }
+details > summary { font-weight: 600; list-style-position: inside; }
+details[open] > summary { margin-bottom: 4px; }
 
 .link {
   direction: ltr;
@@ -151,6 +185,7 @@ input:focus { outline: none; border-bottom: 2px solid var(--accent); }
   user-select: all;
   -webkit-user-select: all;
 }
+.bar .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 
 .segmented {
   display: flex;
@@ -181,98 +216,234 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
 </style>
 </head>
 <body>
-<main>
+<!-- Same shapes as assets/icon.svg, reused by both views. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="cone" viewBox="0 0 256 256">
+    <path d="M112 20h32l18.9 52H93.1z"/><path d="M85.8 92h84.4l14.5 40H71.3z"/>
+    <path d="M64 152h128l16 44H48z"/><rect x="24" y="204" width="208" height="32" rx="14"/>
+  </symbol>
+</svg>
+
+<main id="main-view" hidden>
   <header>
-    <h1>
-      <!-- Same shapes as assets/icon.svg. -->
-      <svg class="logo" viewBox="0 0 256 256" aria-hidden="true">
-        <path d="M112 20h32l18.9 52H93.1z"/><path d="M85.8 92h84.4l14.5 40H71.3z"/>
-        <path d="M64 152h128l16 44H48z"/><rect x="24" y="204" width="208" height="32" rx="14"/>
-      </svg>
-      ريموت VLC
-    </h1>
-    <span id="status" class="status" data-state="starting">جاري التشغيل…</span>
+    <h1><svg class="logo"><use href="#cone"/></svg><span data-i18n="title"></span></h1>
+    <span id="status" class="status" data-state="starting"></span>
   </header>
 
   <div id="fatal" class="bar err" hidden></div>
 
-  <form id="setup" class="card" hidden>
-    <h2>أول مرة</h2>
-    <p class="muted">اختر كلمة سر لواجهة VLC. تنحفظ في ملف الإعدادات وما تحتاج تكتبها مرة ثانية.</p>
-    <input id="password" type="password" autocomplete="new-password" placeholder="حروف وأرقام" dir="ltr">
-    <div class="row"><button class="accent" type="submit">حفظ وتشغيل</button></div>
-  </form>
+  <section class="card">
+    <h2 data-i18n="link_title"></h2>
+    <div class="row">
+      <div id="link" class="link grow">—</div>
+      <button id="copy" class="accent" disabled data-i18n="copy"></button>
+    </div>
+    <div id="tunnel-note" class="bar info"></div>
+  </section>
 
-  <div id="content" hidden>
-    <section class="card">
-      <h2>رابط الشباب</h2>
-      <div class="row">
-        <div id="link" class="link grow">—</div>
-        <button id="copy" class="accent" disabled>نسخ</button>
-      </div>
-      <div id="tunnel-note" class="bar info">جاري تجهيز الرابط العام…</div>
-    </section>
+  <section class="card">
+    <div class="row">
+      <h2 class="grow" id="player-name">VLC</h2>
+      <span id="vlc-state" class="muted">—</span>
+    </div>
+    <div class="segmented" role="radiogroup">
+      <button type="button" role="radio" data-player="system" data-i18n="player_system"></button>
+      <button type="button" role="radio" data-player="vlc">VLC</button>
+    </div>
+    <p id="system-hint" class="muted" hidden data-i18n="system_hint"></p>
+    <div id="title" class="title" dir="auto">—</div>
+    <div class="progress"><div id="fill"></div></div>
+    <div class="times muted"><span id="cur">00:00</span><span id="len">00:00</span></div>
+    <div id="vlc-note" class="bar info" hidden></div>
+    <div class="row" id="pick-row"><button id="pick" data-i18n="pick"></button></div>
+  </section>
 
-    <section class="card">
-      <div class="row">
-        <h2 class="grow" id="player-name">VLC</h2>
-        <span id="vlc-state" class="muted">—</span>
-      </div>
-      <div class="segmented" role="radiogroup" aria-label="المشغل">
-        <button type="button" role="radio" data-player="vlc">VLC</button>
-        <button type="button" role="radio" data-player="system">أي مشغل</button>
-      </div>
-      <p id="system-hint" class="muted" hidden>يتحكم بالمشغل اللي يطلع في ويندوز لما تضغط أزرار الصوت: يوتيوب في المتصفح، سبوتيفاي، نتفلكس وغيرها. الصوت ما ينضبط من هنا.</p>
-      <div id="title" class="title" dir="auto">—</div>
-      <div class="progress"><div id="fill"></div></div>
-      <div class="times muted"><span id="cur">00:00</span><span id="len">00:00</span></div>
-      <div id="vlc-note" class="bar info" hidden></div>
-      <div class="row" id="pick-row"><button id="pick">اختيار فيديو…</button></div>
-    </section>
+  <section class="card">
+    <h2 data-i18n="log_title"></h2>
+    <ul id="log" class="log"></ul>
+    <p id="log-empty" class="muted" data-i18n="log_empty"></p>
+  </section>
 
-    <section class="card">
-      <h2>آخر الأحداث</h2>
-      <ul id="log" class="log"></ul>
-      <p id="log-empty" class="muted">ما أحد ضغط شي للحين.</p>
-    </section>
+  <footer>
+    <button class="subtle" id="open-page" data-i18n="open_page"></button>
+    <button class="subtle" id="open-settings" data-i18n="open_settings"></button>
+  </footer>
+</main>
 
-    <footer>
-      <button class="subtle" id="open-page">جرّب الصفحة</button>
-      <button class="subtle" id="open-settings">ملف الإعدادات</button>
-    </footer>
-  </div>
+<main id="settings-view" hidden>
+  <header>
+    <h1><svg class="logo"><use href="#cone"/></svg><span data-i18n="settings_title"></span></h1>
+    <span id="saved" class="status" data-state="ready" hidden data-i18n="saved"></span>
+  </header>
+
+  <section class="card">
+    <h2 data-i18n="language"></h2>
+    <div class="segmented" role="radiogroup">
+      <button type="button" role="radio" data-lang="auto" data-i18n="lang_auto"></button>
+      <button type="button" role="radio" data-lang="ar">العربية</button>
+      <button type="button" role="radio" data-lang="en">English</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <label class="setting">
+      <span class="grow"><b data-i18n="tracks_title"></b><span class="muted" data-i18n="tracks_desc"></span></span>
+      <input type="checkbox" class="switch" id="allow-tracks">
+    </label>
+  </section>
+
+  <section class="card" id="look-card">
+    <label class="setting">
+      <span class="grow"><b data-i18n="mica_label"></b><span class="muted" data-i18n="mica_desc"></span></span>
+      <input type="checkbox" class="switch" id="mica">
+    </label>
+    <div id="mica-windhawk" class="bar warn" hidden data-i18n="mica_windhawk"></div>
+  </section>
+
+  <details class="card">
+    <summary data-i18n="advanced"></summary>
+    <label for="vlc-password" class="muted" data-i18n="vlc_password"></label>
+    <div class="row">
+      <input id="vlc-password" class="grow" type="password" dir="ltr" autocomplete="off" spellcheck="false">
+      <button id="show-password" data-i18n="show"></button>
+    </div>
+    <p class="muted" data-i18n="vlc_password_desc"></p>
+    <div class="row"><button id="open-folder" data-i18n="open_folder"></button></div>
+  </details>
 </main>
 
 <script>
 (() => {
   const $ = (selector) => document.querySelector(selector);
-  const send = (cmd, value = "") => window.ipc.postMessage(JSON.stringify({ cmd, value }));
+  const send = (cmd, value = "", extra = {}) => window.ipc.postMessage(JSON.stringify({ cmd, value, ...extra }));
+  const VIEW = window.__view === "settings" ? "settings" : "main";
 
-  const LABELS = {
-    play: "شغّل", pause: "أوقف",
-    back60: "رجّع 60 ثانية", back10: "رجّع 10 ثواني",
-    fwd10: "قدّم 10 ثواني", fwd60: "قدّم 60 ثانية",
-    vol_up: "رفع الصوت", vol_down: "خفض الصوت",
-  };
-  const STATES = { playing: "يشتغل", paused: "متوقف مؤقتاً", stopped: "متوقف" };
-  const VLC_ERRORS = {
-    vlc_down: "VLC مو شغال",
-    vlc_auth: "كلمة سر VLC ما تطابق الإعدادات",
-    media_none: "ما فيه شي يشتغل في ويندوز",
-    media_unsupported: "مو مدعوم على هالنظام",
+  const STRINGS = {
+    ar: {
+      title: "ريموت VLC",
+      status_starting: "جاري التشغيل…", status_ready: "شغّال", status_error: "متوقف",
+      link_title: "رابط الشباب", copy: "نسخ",
+      tunnel_starting: "جاري تجهيز الرابط العام…",
+      tunnel_ready_copied: "الرابط جاهز وانسخ للحافظة. الصقه للشباب في ديسكورد.",
+      tunnel_ready: "الرابط جاهز. اضغط نسخ وأرسله للشباب.",
+      tunnel_missing: "الرابط العام يحتاج برنامج cloudflared من Cloudflare، وهو مو موجود. البرنامج ينزّله لك (حوالي 50 ميجا) ويتأكد إنه موقّع من Cloudflare.",
+      tunnel_missing_other: "cloudflared مو مثبت، فما فيه رابط عام. ثبّته بهالأمر وأعد تشغيل البرنامج:",
+      install_cloudflared: "ثبّت cloudflared",
+      tunnel_installing: "جاري تنزيل cloudflared…", tunnel_installing_mb: "جاري تنزيل cloudflared… {mb} ميجا",
+      tunnel_install_failed: "ما قدرت أثبّت cloudflared: {detail}", retry: "حاول مرة ثانية",
+      tunnel_installed: "انثبت cloudflared. شغّل البرنامج بدون --no-tunnel عشان الرابط العام.",
+      tunnel_off: "الرابط العام مطفي، والصفحة تشتغل على جهازك بس.",
+      tunnel_closed: "انقطع النفق والرابط ما عاد يشتغل. أعد تشغيل البرنامج عشان رابط جديد.",
+      copied_ok: "تم نسخ الرابط.", copied_fail: "ما قدرت أنسخ الرابط. حدده وانسخه بنفسك.",
+      player_system: "أي مشغل",
+      system_hint: "يتحكم بالمشغل اللي يطلع في ويندوز لما تضغط أزرار الصوت: يوتيوب في المتصفح، سبوتيفاي، نتفلكس وغيرها. الصوت ما ينضبط من هنا.",
+      pick: "اختيار فيديو…", nothing_playing: "ما فيه شي يشتغل",
+      state_playing: "يشتغل", state_paused: "متوقف مؤقتاً", state_stopped: "متوقف",
+      err_vlc_down: "VLC مو شغال", err_vlc_auth: "كلمة سر VLC ما تطابق الإعدادات",
+      err_media_none: "ما فيه شي يشتغل في ويندوز", err_media_unsupported: "مو مدعوم على هالنظام", err_offline: "غير متصل",
+      launch_starting: "جاري فتح VLC…", launch_opening: "جاري فتح الفيديو…",
+      launch_reused: "VLC كان مفتوح والبرنامج يستخدمه. وبما إنه انفتح قبل البرنامج، يبقى مفتوح لما تسكّر البرنامج.",
+      launch_reused_files: "افتح الفيديو من نافذة VLC أو من زر اختيار فيديو.",
+      launch_started: "انفتح VLC.", launch_opened: "انفتح الفيديو في VLC.",
+      launch_wrong_password: "فيه VLC مفتوح بكلمة سر ثانية. سكّره وأعد تشغيل البرنامج.",
+      launch_not_found: "VLC مو مثبت. ثبّته بضغطة، أو نزّله من موقعه. ولو ما تحتاجه، استخدم «أي مشغل».",
+      install_vlc: "ثبّت VLC", vlc_site: "موقع VLC",
+      launch_installing_vlc: "جاري تثبيت VLC… وافق على طلب ويندوز لو طلع.",
+      launch_install_vlc_failed: "ما قدرت أثبّت VLC: {detail}",
+      launch_failed: "ما قدرت أفتح VLC: {detail}",
+      launch_not_answering: "انفتح VLC بس واجهته ما ردّت للحين. شيّك على نافذة VLC.",
+      log_title: "آخر الأحداث", log_empty: "ما أحد ضغط شي للحين.",
+      open_page: "جرّب الصفحة", open_settings: "الإعدادات",
+      fatal_port_in_use: "البرنامج شغّال في نافذة ثانية (المنفذ {port} مشغول). سكّرها وافتح البرنامج من جديد.",
+      fatal_server: "ما قدرت أشغّل السيرفر: {detail}", fatal_settings: "ما قدرت أحفظ الإعدادات: {detail}",
+      act_play: "شغّل", act_pause: "أوقف", act_back60: "رجّع 60 ثانية", act_back10: "رجّع 10 ثواني",
+      act_fwd10: "قدّم 10 ثواني", act_fwd60: "قدّم 60 ثانية", act_vol_up: "رفع الصوت", act_vol_down: "خفض الصوت",
+      act_next: "التالي", act_prev: "السابق",
+      settings_title: "الإعدادات", saved: "انحفظ",
+      language: "اللغة", lang_auto: "تلقائي",
+      tracks_title: "التالي والسابق",
+      tracks_desc: "يخلي الشباب ينتقلون للمقطع التالي أو السابق في قوائم التشغيل.",
+      mica_label: "خلفية Mica (ويندوز 11)",
+      mica_desc: "خلفية شفافة بلمسة ويندوز 11. لو طفيتها تصير الخلفية عادية.",
+      mica_windhawk: "لقينا Windhawk في جهازك، فطفيناها احتياطاً لأن بعض إضافاته تخلي النافذة بيضا والكلام ما يبان. لو الشكل سليم عندك شغّلها، والبرنامج بيتذكر اختيارك.",
+      advanced: "متقدم", vlc_password: "كلمة سر واجهة VLC",
+      vlc_password_desc: "البرنامج يسويها لحاله. غيّرها بس إذا تبغى تستخدم VLC مفتوح بكلمة سر ثانية. تتطبق بعد إعادة التشغيل.",
+      show: "إظهار", hide: "إخفاء", open_folder: "فتح مجلد الإعدادات",
+    },
+    en: {
+      title: "VLC Remote",
+      status_starting: "Starting…", status_ready: "Running", status_error: "Stopped",
+      link_title: "Friends link", copy: "Copy",
+      tunnel_starting: "Preparing the public link…",
+      tunnel_ready_copied: "The link is ready and copied. Paste it to your friends on Discord.",
+      tunnel_ready: "The link is ready. Press Copy and send it to your friends.",
+      tunnel_missing: "The public link needs Cloudflare's cloudflared, which isn't installed. The app can download it (about 50 MB) and check that it's signed by Cloudflare.",
+      tunnel_missing_other: "cloudflared isn't installed, so there's no public link. Install it with this command and restart the app:",
+      install_cloudflared: "Install cloudflared",
+      tunnel_installing: "Downloading cloudflared…", tunnel_installing_mb: "Downloading cloudflared… {mb} MB",
+      tunnel_install_failed: "Couldn't install cloudflared: {detail}", retry: "Try again",
+      tunnel_installed: "cloudflared is installed. Run the app without --no-tunnel for the public link.",
+      tunnel_off: "The public link is off; the page works on this PC only.",
+      tunnel_closed: "The tunnel closed and the link stopped working. Restart the app for a new one.",
+      copied_ok: "Link copied.", copied_fail: "Couldn't copy the link. Select it and copy it yourself.",
+      player_system: "Any player",
+      system_hint: "Controls the player Windows shows when you press the volume keys: YouTube in a browser, Spotify, Netflix and more. Volume can't be changed in this mode.",
+      pick: "Choose a video…", nothing_playing: "Nothing playing",
+      state_playing: "Playing", state_paused: "Paused", state_stopped: "Stopped",
+      err_vlc_down: "VLC isn't running", err_vlc_auth: "VLC's password doesn't match the settings",
+      err_media_none: "Nothing is playing in Windows", err_media_unsupported: "Not supported on this system", err_offline: "Offline",
+      launch_starting: "Opening VLC…", launch_opening: "Opening the video…",
+      launch_reused: "VLC was already open, so the app uses it. Since the app didn't open it, it stays open when you close the app.",
+      launch_reused_files: "Open the video from VLC's window or with Choose a video.",
+      launch_started: "VLC is open.", launch_opened: "The video opened in VLC.",
+      launch_wrong_password: "A VLC is open with a different password. Close it and restart the app.",
+      launch_not_found: "VLC isn't installed. Install it with one click or download it from its website. If you don't need it, use Any player.",
+      install_vlc: "Install VLC", vlc_site: "VLC website",
+      launch_installing_vlc: "Installing VLC… approve Windows' prompt if it appears.",
+      launch_install_vlc_failed: "Couldn't install VLC: {detail}",
+      launch_failed: "Couldn't open VLC: {detail}",
+      launch_not_answering: "VLC opened but its web interface isn't answering yet. Check the VLC window.",
+      log_title: "Recent activity", log_empty: "Nobody has pressed anything yet.",
+      open_page: "Try the page", open_settings: "Settings",
+      fatal_port_in_use: "The app is already running in another window (port {port} is in use). Close it and open the app again.",
+      fatal_server: "Couldn't start the server: {detail}", fatal_settings: "Couldn't save the settings: {detail}",
+      act_play: "Play", act_pause: "Pause", act_back60: "Back 60 s", act_back10: "Back 10 s",
+      act_fwd10: "Forward 10 s", act_fwd60: "Forward 60 s", act_vol_up: "Volume up", act_vol_down: "Volume down",
+      act_next: "Next", act_prev: "Previous",
+      settings_title: "Settings", saved: "Saved",
+      language: "Language", lang_auto: "Automatic",
+      tracks_title: "Next and previous",
+      tracks_desc: "Lets friends skip to the next or previous item in playlists.",
+      mica_label: "Mica background (Windows 11)",
+      mica_desc: "A see-through Windows 11 background. Off gives a plain background.",
+      mica_windhawk: "Windhawk was found on this PC, so this is off to be safe: some of its mods turn the window white with unreadable text. If it looks fine for you, turn it on; the app remembers your choice.",
+      advanced: "Advanced", vlc_password: "VLC web interface password",
+      vlc_password_desc: "The app makes this for you. Only change it to use a VLC that's open with another password. Applies after a restart.",
+      show: "Show", hide: "Hide", open_folder: "Open settings folder",
+    },
   };
 
-  // "vlc" or "system" (any player in Windows' media overlay).
-  let player = "vlc";
-  function showPlayer(next) {
-    player = next;
-    document.querySelectorAll("[data-player]").forEach((button) => {
-      button.setAttribute("aria-checked", String(button.dataset.player === next));
+  // "auto" follows the system language, which the web view reports as navigator.language.
+  let languageSetting = "auto";
+  let lang = "ar";
+  const resolve = (setting) => setting === "auto"
+    ? ((navigator.language || "en").toLowerCase().startsWith("ar") ? "ar" : "en")
+    : setting;
+  function t(key, vars = {}) {
+    let text = STRINGS[lang][key] ?? STRINGS.en[key] ?? key;
+    for (const [name, value] of Object.entries(vars)) text = text.replaceAll(`{${name}}`, value);
+    return text;
+  }
+  function applyLanguage(setting) {
+    languageSetting = setting || "auto";
+    lang = resolve(languageSetting);
+    document.documentElement.lang = lang;
+    document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
+    document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
+    document.querySelectorAll("[data-lang]").forEach((button) => {
+      button.setAttribute("aria-checked", String(button.dataset.lang === languageSetting));
     });
-    $("#player-name").textContent = next === "vlc" ? "VLC" : "أي مشغل";
-    $("#pick-row").hidden = next !== "vlc";
-    $("#system-hint").hidden = next !== "system";
-    if (next !== "vlc") $("#vlc-note").hidden = true;
+    rerender();
   }
 
   const pad = (n) => String(n).padStart(2, "0");
@@ -282,7 +453,8 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
     return (h ? h + ":" : "") + pad(Math.floor((s % 3600) / 60)) + ":" + pad(s % 60);
   }
 
-  function note(el, kind, text, code) {
+  // A note: a colored bar with text, an optional command and optional buttons.
+  function note(el, kind, text, { code, buttons = [] } = {}) {
     el.className = `bar ${kind}`;
     el.textContent = text;
     if (code) {
@@ -290,162 +462,261 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       c.textContent = code;
       el.append(" ", c);
     }
+    if (buttons.length) {
+      const row = document.createElement("div");
+      row.className = "actions";
+      for (const { label, onClick, accent } of buttons) {
+        const button = document.createElement("button");
+        if (accent) button.className = "accent";
+        button.textContent = label;
+        button.addEventListener("click", onClick);
+        row.append(button);
+      }
+      el.append(row);
+    }
     el.hidden = false;
   }
 
+  // ---- main window -------------------------------------------------------------------
+  let statusState = "starting";
+  let player = "system";
+  let vlcInstalled = true;
+  let lastTunnel = null;
+  let lastStatus = null;
+  let lastLaunch = null;
+  let lastFatal = null;
   let vlcNoteTimer;
-  function vlcNote(kind, text, sticky) {
+  const logEntries = [];
+
+  function setStatus(state) {
+    statusState = state;
+    const el = $("#status");
+    el.dataset.state = state;
+    el.textContent = t(`status_${state}`);
+  }
+
+  function showPlayer(next) {
+    player = next;
+    document.querySelectorAll("[data-player]").forEach((button) => {
+      button.setAttribute("aria-checked", String(button.dataset.player === next));
+    });
+    $("#player-name").textContent = next === "vlc" ? "VLC" : t("player_system");
+    $("#pick-row").hidden = next !== "vlc";
+    $("#system-hint").hidden = next !== "system";
+    if (next !== "vlc") $("#vlc-note").hidden = true;
+  }
+
+  function renderLog() {
+    const log = $("#log");
+    log.replaceChildren(...logEntries.map((entry) => {
+      const li = document.createElement("li");
+      const time = document.createElement("time");
+      time.textContent = entry.time;
+      const who = document.createElement("span");
+      who.className = "grow";
+      who.textContent = entry.who;
+      const what = document.createElement("span");
+      what.textContent = t(`act_${entry.action}`);
+      li.append(time, who, what);
+      return li;
+    }));
+    $("#log-empty").hidden = logEntries.length > 0;
+  }
+
+  function rerender() {
+    if (VIEW !== "main") return;
+    document.title = t("title");
+    setStatus(statusState);
+    showPlayer(player);
+    if (lastFatal) app.fatal(lastFatal);
+    if (lastTunnel) app.tunnel(lastTunnel);
+    if (lastStatus) app.vlc(lastStatus);
+    if (lastLaunch && !$("#vlc-note").hidden) app.vlcLaunch(lastLaunch);
+    renderLog();
+  }
+
+  function vlcNote(kind, text, sticky, buttons) {
     const el = $("#vlc-note");
-    note(el, kind, text);
+    note(el, kind, text, { buttons });
     clearTimeout(vlcNoteTimer);
     if (!sticky) vlcNoteTimer = setTimeout(() => { el.hidden = true; }, 6000);
   }
 
-  function setStatus(state, text) {
-    const el = $("#status");
-    el.dataset.state = state;
-    el.textContent = text;
+  // ---- settings window ---------------------------------------------------------------
+  let savedTimer;
+  function setSetting(key, value) {
+    send("setSetting", value, { key });
   }
 
-  window.app = {
+  const app = {
+    // Main window.
     init(s) {
       document.documentElement.dataset.platform = s.platform;
-      document.documentElement.classList.toggle("no-mica", !s.mica);
-      $("#setup").hidden = !s.needsPassword;
-      $("#content").hidden = s.needsPassword;
-      showPlayer(s.player || "vlc");
-      if (s.needsPassword) {
-        setStatus("starting", "يحتاج إعداد");
-        $("#password").focus();
-      }
+      document.documentElement.classList.toggle("mica", Boolean(s.mica));
+      vlcInstalled = s.vlcInstalled !== false;
+      player = s.player || "system";
+      applyLanguage(s.language);
     },
-
+    setLanguage(setting) {
+      applyLanguage(setting);
+    },
     serverUp() {
-      setStatus("ready", "شغّال");
+      setStatus("ready");
     },
-
     fatal(f) {
-      const messages = {
-        port_in_use: `البرنامج شغّال في نافذة ثانية (المنفذ ${f.port} مشغول). سكّرها وافتح البرنامج من جديد.`,
-        server: `ما قدرت أشغّل السيرفر: ${f.detail}`,
-        settings: `ما قدرت أحفظ الإعدادات: ${f.detail}`,
-      };
-      note($("#fatal"), "err", messages[f.code] || String(f.detail || f.code));
-      setStatus("error", "متوقف");
+      lastFatal = f;
+      note($("#fatal"), "err", t(`fatal_${f.code}`, f));
+      setStatus("error");
     },
-
-    tunnel(t) {
+    tunnel(state) {
+      lastTunnel = state;
       const el = $("#tunnel-note");
-      const copy = $("#copy");
-      copy.disabled = t.state !== "ready";
-      if (t.state !== "ready") $("#link").textContent = "—";
-      switch (t.state) {
-        case "starting":
-          note(el, "info", "جاري تجهيز الرابط العام…");
-          break;
+      $("#copy").disabled = state.state !== "ready";
+      if (state.state !== "ready") $("#link").textContent = "—";
+      const install = { label: t("install_cloudflared"), onClick: () => send("installTunnel"), accent: true };
+      switch (state.state) {
+        case "starting": return note(el, "info", t("tunnel_starting"));
         case "ready":
-          $("#link").textContent = t.link;
-          note(el, "ok", t.copied
-            ? "الرابط جاهز وانسخ للحافظة. الصقه للشباب في ديسكورد."
-            : "الرابط جاهز. اضغط نسخ وأرسله للشباب.");
-          break;
+          $("#link").textContent = state.link;
+          return note(el, "ok", t(state.copied ? "tunnel_ready_copied" : "tunnel_ready"));
         case "missing":
-          note(el, "warn", "cloudflared مو مثبت، فما فيه رابط عام. ثبّته بهالأمر وأعد تشغيل البرنامج:", t.hint);
-          break;
-        case "off":
-          note(el, "info", "الرابط العام مطفي، والصفحة تشتغل على جهازك بس.");
-          break;
-        case "closed":
-          note(el, "err", "انقطع النفق والرابط ما عاد يشتغل. أعد تشغيل البرنامج عشان رابط جديد.");
-          break;
+          return document.documentElement.dataset.platform === "windows"
+            ? note(el, "warn", t("tunnel_missing"), { buttons: [install] })
+            : note(el, "warn", t("tunnel_missing_other"), { code: state.hint });
+        case "installing":
+          return note(el, "info", state.mb > 0 ? t("tunnel_installing_mb", state) : t("tunnel_installing"));
+        case "install_failed":
+          return note(el, "err", t("tunnel_install_failed", state), { buttons: [{ ...install, label: t("retry") }] });
+        case "installed": return note(el, "ok", t("tunnel_installed"));
+        case "off": return note(el, "info", t("tunnel_off"));
+        case "closed": return note(el, "err", t("tunnel_closed"));
       }
     },
-
     copied(ok) {
-      note($("#tunnel-note"), ok ? "ok" : "err",
-        ok ? "تم نسخ الرابط." : "ما قدرت أنسخ الرابط. حدده وانسخه بنفسك.");
+      note($("#tunnel-note"), ok ? "ok" : "err", t(ok ? "copied_ok" : "copied_fail"));
     },
-
     player(next) {
       showPlayer(next);
     },
-
     vlc(s) {
       if (s.player && s.player !== player) return; // from before a switch
-      if (player === "system") $("#player-name").textContent = (s.ok && s.source) || "أي مشغل";
+      lastStatus = s;
+      if (player === "system") $("#player-name").textContent = (s.ok && s.source) || t("player_system");
       if (!s.ok) {
-        $("#vlc-state").textContent = VLC_ERRORS[s.error] || "غير متصل";
+        $("#vlc-state").textContent = t(`err_${s.error}`) === `err_${s.error}` ? t("err_offline") : t(`err_${s.error}`);
         $("#title").textContent = "—";
         $("#cur").textContent = $("#len").textContent = "00:00";
         $("#fill").style.width = "0%";
         return;
       }
-      $("#vlc-state").textContent = STATES[s.state] || s.state;
-      $("#title").textContent = s.title || "ما فيه شي يشتغل";
+      $("#vlc-state").textContent = t(`state_${s.state}`);
+      $("#title").textContent = s.title || t("nothing_playing");
       $("#cur").textContent = fmt(s.time);
       $("#len").textContent = fmt(s.length);
       $("#fill").style.width = s.length > 0 ? Math.min(100, (s.time / s.length) * 100) + "%" : "0%";
     },
-
     vlcLaunch(r) {
+      lastLaunch = r;
+      const installButtons = [
+        { label: t("install_vlc"), onClick: () => send("installVlc"), accent: true },
+        { label: t("vlc_site"), onClick: () => send("openVlcWebsite") },
+      ];
       switch (r.result) {
-        case "starting": return vlcNote("info", "جاري فتح VLC…", true);
-        case "opening": return vlcNote("info", "جاري فتح الفيديو…", true);
-        case "reused": return vlcNote("info", (r.filesIgnored
-          ? "VLC كان مفتوح والبرنامج يستخدمه. افتح الفيديو من نافذته أو من زر اختيار فيديو."
-          : "VLC كان مفتوح والبرنامج يستخدمه.") + " وبما إنه انفتح قبل البرنامج، يبقى مفتوح لما تسكّر البرنامج.");
-        case "started": return vlcNote("ok", "انفتح VLC.");
-        case "opened": return vlcNote("ok", "انفتح الفيديو في VLC.");
-        case "wrong_password": return vlcNote("err", "فيه VLC مفتوح بكلمة سر ثانية. سكّره وأعد تشغيل البرنامج.", true);
-        case "not_found": return vlcNote("err", "ما لقيت VLC. ثبّته من videolan.org أو عدّل vlc_path في ملف الإعدادات.", true);
-        case "failed": return vlcNote("err", `ما قدرت أفتح VLC: ${r.detail}`, true);
-        case "not_answering": return vlcNote("warn", "انفتح VLC بس واجهته ما ردّت للحين. شيّك على نافذة VLC.", true);
+        case "starting": return vlcNote("info", t("launch_starting"), true);
+        case "opening": return vlcNote("info", t("launch_opening"), true);
+        case "reused":
+          return vlcNote("info", (r.filesIgnored ? t("launch_reused_files") + " " : "") + t("launch_reused"));
+        case "started": vlcInstalled = true; return vlcNote("ok", t("launch_started"));
+        case "opened": return vlcNote("ok", t("launch_opened"));
+        case "wrong_password": return vlcNote("err", t("launch_wrong_password"), true);
+        case "not_found":
+          vlcInstalled = false;
+          return vlcNote("warn", t("launch_not_found"), true, installButtons);
+        case "installing_vlc": return vlcNote("info", t("launch_installing_vlc"), true);
+        case "install_vlc_failed": return vlcNote("err", t("launch_install_vlc_failed", r), true, installButtons);
+        case "failed": return vlcNote("err", t("launch_failed", r), true);
+        case "not_answering": return vlcNote("warn", t("launch_not_answering"), true);
       }
     },
-
     action(a) {
-      const li = document.createElement("li");
-      const time = document.createElement("time");
-      time.textContent = a.time;
-      const who = document.createElement("span");
-      who.className = "grow";
-      who.textContent = a.who;
-      const what = document.createElement("span");
-      what.textContent = LABELS[a.action] || a.action;
-      li.append(time, who, what);
-      const log = $("#log");
-      log.prepend(li);
-      while (log.children.length > 50) log.lastElementChild.remove();
-      $("#log-empty").hidden = true;
+      logEntries.unshift(a);
+      if (logEntries.length > 50) logEntries.pop();
+      renderLog();
+    },
+
+    // Settings window.
+    initSettings(s) {
+      document.documentElement.dataset.platform = s.platform;
+      $("#allow-tracks").checked = Boolean(s.allowTracks);
+      $("#mica").checked = Boolean(s.mica);
+      document.documentElement.classList.toggle("mica", Boolean(s.mica));
+      // Explain the automatic "off" until the host makes a choice of their own.
+      $("#mica-windhawk").hidden = !(s.windhawk && s.micaAuto);
+      $("#vlc-password").value = s.vlcPassword || "";
+      $("#look-card").hidden = s.platform !== "windows";
+      applyLanguage(s.language);
+      document.title = t("settings_title");
+    },
+    // Both windows: Mica was turned on or off from Settings.
+    setMica(on) {
+      document.documentElement.classList.toggle("mica", Boolean(on));
+      if (VIEW === "settings") {
+        $("#mica").checked = Boolean(on);
+        $("#mica-windhawk").hidden = true;
+      }
+    },
+    saved() {
+      const el = $("#saved");
+      el.hidden = false;
+      clearTimeout(savedTimer);
+      savedTimer = setTimeout(() => { el.hidden = true; }, 1500);
     },
   };
+  window.app = app;
 
-  $("#setup").addEventListener("submit", (event) => {
-    event.preventDefault();
-    const password = $("#password").value.trim();
-    if (!password) return;
-    $("#setup").hidden = true;
-    $("#content").hidden = false;
-    setStatus("starting", "جاري التشغيل…");
-    send("setPassword", password);
-  });
-  document.querySelectorAll("[data-player]").forEach((button) => {
-    button.addEventListener("click", () => {
-      if (button.dataset.player === player) return;
-      showPlayer(button.dataset.player);
-      send("setPlayer", button.dataset.player);
-    });
-  });
-  $("#copy").addEventListener("click", () => send("copy"));
-  $("#pick").addEventListener("click", () => send("pickVideo"));
-  $("#open-page").addEventListener("click", () => send("openPage"));
-  $("#open-settings").addEventListener("click", () => send("openSettings"));
   // An app window, not a browser: no Back/Reload/Inspect menu except where text can be copied.
   document.addEventListener("contextmenu", (event) => {
     if (!event.target.closest(".link, input, code")) event.preventDefault();
   });
 
-  send("ready");
+  if (VIEW === "settings") {
+    $("#settings-view").hidden = false;
+    document.querySelectorAll("[data-lang]").forEach((button) => {
+      button.addEventListener("click", () => {
+        applyLanguage(button.dataset.lang);
+        document.title = t("settings_title");
+        setSetting("language", button.dataset.lang);
+      });
+    });
+    $("#allow-tracks").addEventListener("change", (event) => setSetting("allowTracks", event.target.checked));
+    $("#mica").addEventListener("change", (event) => setSetting("mica", event.target.checked));
+    $("#vlc-password").addEventListener("change", (event) => {
+      if (event.target.value.trim()) setSetting("vlcPassword", event.target.value.trim());
+    });
+    $("#show-password").addEventListener("click", () => {
+      const input = $("#vlc-password");
+      input.type = input.type === "password" ? "text" : "password";
+      $("#show-password").textContent = t(input.type === "password" ? "show" : "hide");
+    });
+    $("#open-folder").addEventListener("click", () => send("openSettingsFolder"));
+    applyLanguage("auto");
+    send("settingsReady");
+  } else {
+    $("#main-view").hidden = false;
+    document.querySelectorAll("[data-player]").forEach((button) => {
+      button.addEventListener("click", () => {
+        if (button.dataset.player === player) return;
+        showPlayer(button.dataset.player);
+        send("setPlayer", button.dataset.player);
+      });
+    });
+    $("#copy").addEventListener("click", () => send("copy"));
+    $("#pick").addEventListener("click", () => send("pickVideo"));
+    $("#open-page").addEventListener("click", () => send("openPage"));
+    $("#open-settings").addEventListener("click", () => send("openSettings"));
+    applyLanguage("auto");
+    send("ready");
+  }
 })();
 </script>
 </body>
