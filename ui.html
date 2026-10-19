@@ -152,6 +152,19 @@ input:focus { outline: none; border-bottom: 2px solid var(--accent); }
   -webkit-user-select: all;
 }
 
+.segmented {
+  display: flex;
+  gap: 2px;
+  width: fit-content;
+  padding: 2px;
+  background: var(--control);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+}
+.segmented button { min-height: 28px; padding: 2px 14px; border: 0; background: transparent; }
+.segmented button:hover { background: var(--control-hover); }
+.segmented button[aria-checked="true"] { background: var(--accent); color: var(--on-accent); }
+
 .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .progress { direction: ltr; height: 4px; border-radius: 2px; background: var(--track); overflow: hidden; }
 .progress > div { height: 100%; width: 0; background: var(--accent); border-radius: 2px; transition: width 0.4s linear; }
@@ -202,14 +215,19 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
 
     <section class="card">
       <div class="row">
-        <h2 class="grow">VLC</h2>
+        <h2 class="grow" id="player-name">VLC</h2>
         <span id="vlc-state" class="muted">—</span>
       </div>
+      <div class="segmented" role="radiogroup" aria-label="المشغل">
+        <button type="button" role="radio" data-player="vlc">VLC</button>
+        <button type="button" role="radio" data-player="system">أي مشغل</button>
+      </div>
+      <p id="system-hint" class="muted" hidden>يتحكم بالمشغل اللي يطلع في ويندوز لما تضغط أزرار الصوت: يوتيوب في المتصفح، سبوتيفاي، نتفلكس وغيرها. الصوت ما ينضبط من هنا.</p>
       <div id="title" class="title" dir="auto">—</div>
       <div class="progress"><div id="fill"></div></div>
       <div class="times muted"><span id="cur">00:00</span><span id="len">00:00</span></div>
       <div id="vlc-note" class="bar info" hidden></div>
-      <div class="row"><button id="pick">اختيار فيديو…</button></div>
+      <div class="row" id="pick-row"><button id="pick">اختيار فيديو…</button></div>
     </section>
 
     <section class="card">
@@ -237,7 +255,25 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
     vol_up: "رفع الصوت", vol_down: "خفض الصوت",
   };
   const STATES = { playing: "يشتغل", paused: "متوقف مؤقتاً", stopped: "متوقف" };
-  const VLC_ERRORS = { vlc_down: "VLC مو شغال", vlc_auth: "كلمة سر VLC ما تطابق الإعدادات" };
+  const VLC_ERRORS = {
+    vlc_down: "VLC مو شغال",
+    vlc_auth: "كلمة سر VLC ما تطابق الإعدادات",
+    media_none: "ما فيه شي يشتغل في ويندوز",
+    media_unsupported: "مو مدعوم على هالنظام",
+  };
+
+  // "vlc" or "system" (any player in Windows' media overlay).
+  let player = "vlc";
+  function showPlayer(next) {
+    player = next;
+    document.querySelectorAll("[data-player]").forEach((button) => {
+      button.setAttribute("aria-checked", String(button.dataset.player === next));
+    });
+    $("#player-name").textContent = next === "vlc" ? "VLC" : "أي مشغل";
+    $("#pick-row").hidden = next !== "vlc";
+    $("#system-hint").hidden = next !== "system";
+    if (next !== "vlc") $("#vlc-note").hidden = true;
+  }
 
   const pad = (n) => String(n).padStart(2, "0");
   function fmt(total) {
@@ -277,6 +313,7 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       document.documentElement.classList.toggle("no-mica", !s.mica);
       $("#setup").hidden = !s.needsPassword;
       $("#content").hidden = s.needsPassword;
+      showPlayer(s.player || "vlc");
       if (s.needsPassword) {
         setStatus("starting", "يحتاج إعداد");
         $("#password").focus();
@@ -329,7 +366,13 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
         ok ? "تم نسخ الرابط." : "ما قدرت أنسخ الرابط. حدده وانسخه بنفسك.");
     },
 
+    player(next) {
+      showPlayer(next);
+    },
+
     vlc(s) {
+      if (s.player && s.player !== player) return; // from before a switch
+      if (player === "system") $("#player-name").textContent = (s.ok && s.source) || "أي مشغل";
       if (!s.ok) {
         $("#vlc-state").textContent = VLC_ERRORS[s.error] || "غير متصل";
         $("#title").textContent = "—";
@@ -385,6 +428,13 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
     $("#content").hidden = false;
     setStatus("starting", "جاري التشغيل…");
     send("setPassword", password);
+  });
+  document.querySelectorAll("[data-player]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (button.dataset.player === player) return;
+      showPlayer(button.dataset.player);
+      send("setPlayer", button.dataset.player);
+    });
   });
   $("#copy").addEventListener("click", () => send("copy"));
   $("#pick").addEventListener("click", () => send("pickVideo"));

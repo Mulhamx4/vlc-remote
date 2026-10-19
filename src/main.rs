@@ -6,13 +6,14 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod gui;
+mod media;
 mod remote;
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 
-use remote::VlcLaunch;
+use remote::{Player, VlcLaunch};
 
 const USAGE: &str = "\
 Usage: vlc-remote [options] [video files]
@@ -26,7 +27,9 @@ Options:
   --no-tunnel   local only, no public link
   -h, --help    show this help
 
-Settings live in the file shown at startup (VLC_REMOTE_CONFIG overrides its path).";
+Settings live in the file shown at startup (VLC_REMOTE_CONFIG overrides its path).
+Set \"player\" to \"system\" there to control whatever plays in Windows' media overlay
+(YouTube in a browser, Spotify, ...) instead of VLC; the window has a switch for it.";
 
 /// What the command line asked for.
 pub struct Options {
@@ -121,7 +124,9 @@ fn run_headless(options: &Options) -> Result<(), String> {
     println!("Local test link: {}", config.local_link());
     println!("Settings file: {}", path.display());
 
-    if !options.no_vlc {
+    if config.player == Player::System {
+        println!("Controlling the player in Windows' media overlay (\"player\": \"system\").");
+    } else if !options.no_vlc {
         println!("{}", describe(&remote::ensure_vlc(&config, &options.files)));
     }
     // Kept for as long as the server runs; the tunnel closes together with this process.

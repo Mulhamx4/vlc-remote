@@ -35,6 +35,8 @@ main {
   max-width: 440px;
   padding: 20px 16px 32px;
   display: grid;
+  /* minmax(0, 1fr): a long title gets an ellipsis instead of widening the page past the screen. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   align-content: start;
 }
@@ -80,8 +82,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 
 /* Media controls keep the usual left-to-right order (back on the left, forward on the right). */
 .controls { direction: ltr; display: grid; gap: 10px; }
-.two { grid-template-columns: 1fr 1fr; }
-.four { grid-template-columns: repeat(4, 1fr); }
+.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .big { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 22px 8px; font-size: 18px; font-weight: 600; }
 .big svg { width: 34px; height: 34px; }
 .big.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
@@ -200,7 +202,13 @@ button:disabled:active { transform: none; }
     vlc_auth: "كلمة سر VLC في إعدادات السيرفر غلط.",
     network: "ما قدرت أوصل للسيرفر.",
     name_required: "اكتب اسمك أول عشان تقدر تتحكم.",
+    media_none: "ما فيه شي يشتغل عند صاحب الجهاز.",
+    media_unsupported: "التحكم بأي مشغل يشتغل على ويندوز بس.",
+    action_failed: "المشغل ما قبل الأمر. جرّب مرة ثانية.",
+    action_unsupported: "هالأمر مو مدعوم مع هالمشغل.",
   };
+  // Errors about one button press: shown, but the player itself is still fine.
+  const SOFT_ERRORS = ["name_required", "action_failed", "action_unsupported"];
 
   // The key travels in the URL fragment (#key), which browsers never send to the server.
   let key = store.get("vlc-key");
@@ -210,19 +218,26 @@ button:disabled:active { transform: none; }
 
   // A name is required (the server refuses actions without one), so the controls stay
   // disabled until it is filled in.
+  // Buttons are also disabled when the player cannot do that (a browser's YouTube has no
+  // volume control through Windows, for example).
   const nameInput = $("#name");
   const actionButtons = document.querySelectorAll("[data-action]");
-  function lockWithoutName() {
+  let can = { seek: true, volume: true };
+  function updateButtons() {
     const named = nameInput.value.trim().length > 0;
-    actionButtons.forEach((button) => { button.disabled = !named; });
+    actionButtons.forEach((button) => {
+      const action = button.dataset.action;
+      const supported = action.startsWith("vol_") ? can.volume : /^(back|fwd)/.test(action) ? can.seek : true;
+      button.disabled = !named || !supported;
+    });
     $("#name-card").classList.toggle("need", !named);
   }
   nameInput.value = store.get("vlc-name");
   nameInput.addEventListener("input", () => {
     store.set("vlc-name", nameInput.value.trim());
-    lockWithoutName();
+    updateButtons();
   });
-  lockWithoutName();
+  updateButtons();
 
   async function call(path, method = "GET") {
     try {
@@ -249,10 +264,10 @@ button:disabled:active { transform: none; }
     const banner = $("#banner");
     const pill = $("#pill");
     $("#keybox").hidden = status.error !== "unauthorized";
-    if (status.error === "name_required") {
-      banner.textContent = ERRORS.name_required;
+    if (SOFT_ERRORS.includes(status.error)) {
+      banner.textContent = ERRORS[status.error];
       banner.hidden = false;
-      nameInput.focus();
+      if (status.error === "name_required") nameInput.focus();
       return;
     }
     if (!status.ok) {
@@ -270,7 +285,9 @@ button:disabled:active { transform: none; }
     $("#cur").textContent = fmt(status.time);
     $("#len").textContent = fmt(status.length);
     $("#fill").style.width = status.length > 0 ? Math.min(100, (status.time / status.length) * 100) + "%" : "0%";
-    $("#vol").textContent = Math.round((status.volume || 0) / 2.56) + "%"; // VLC: 256 = 100%
+    $("#vol").textContent = status.volume == null ? "—" : Math.round(status.volume / 2.56) + "%"; // VLC: 256 = 100%
+    can = { seek: status.can?.seek !== false, volume: status.can?.volume !== false };
+    updateButtons();
     $("#b-play").classList.toggle("on", status.state === "playing");
     $("#b-pause").classList.toggle("on", status.state === "paused");
     const last = status.last;

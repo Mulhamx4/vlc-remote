@@ -17,7 +17,7 @@ use tao::window::{Window, WindowBuilder};
 use wry::WebViewBuilder;
 
 use crate::Options;
-use crate::remote::{self, BindError, Config, VlcLaunch};
+use crate::remote::{self, BindError, Config, Player, Remote, VlcLaunch};
 
 const UI: &str = include_str!("../ui.html");
 const MEDIA_EXTENSIONS: &[&str] = &[
@@ -38,6 +38,8 @@ struct App {
     started: AtomicBool,
     link: Mutex<Option<String>>,
     tunnel: Mutex<Option<Child>>,
+    /// The page server, once started; the player switch updates it while it runs.
+    remote: Mutex<Option<Arc<Remote>>>,
     proxy: EventLoopProxy<UiEvent>,
 }
 
@@ -81,6 +83,7 @@ pub fn run(options: Options) -> Result<(), String> {
         started: AtomicBool::new(false),
         link: Mutex::new(None),
         tunnel: Mutex::new(None),
+        remote: Mutex::new(None),
         proxy: event_loop.create_proxy(),
     });
     // WebView2 keeps a browser profile (cache, storage). Keep it with the settings rather than
@@ -149,13 +152,15 @@ fn on_message(app: &Arc<App>, body: &str, mica: bool) {
     let value = message["value"].as_str().unwrap_or("").trim();
     match message["cmd"].as_str().unwrap_or("") {
         "ready" => {
-            let needs_password = app.config().vlc_password.is_empty();
+            let config = app.config();
+            let needs_password = config.vlc_password.is_empty();
             app.call(
                 "init",
                 json!({
                     "platform": std::env::consts::OS,
                     "mica": mica,
                     "needsPassword": needs_password,
+                    "player": config.player,
                 }),
             );
             if !needs_password {
@@ -171,6 +176,33 @@ fn on_message(app: &Arc<App>, body: &str, mica: bool) {
             match remote::save_config(&app.settings, &config) {
                 Ok(()) => start(app),
                 Err(detail) => app.call("fatal", json!({"code": "settings", "detail": detail})),
+            }
+        }
+        "setPlayer" => {
+            let player = match value {
+                "vlc" => Player::Vlc,
+                "system" => Player::System,
+                _ => return,
+            };
+            let config = {
+                let mut config = app.config.lock().unwrap();
+                config.player = player;
+                config.clone()
+            };
+            if let Err(detail) = remote::save_config(&app.settings, &config) {
+                app.call("fatal", json!({"code": "settings", "detail": detail}));
+            }
+            if let Some(service) = app.remote.lock().unwrap().as_ref() {
+                service.set_player(player);
+            }
+            app.call("player", json!(player));
+            // Switching back to VLC while running: open it if it is not up yet.
+            if player == Player::Vlc && !app.options.no_vlc && app.started.load(Ordering::SeqCst) {
+                let app = Arc::clone(app);
+                thread::spawn(move || {
+                    app.call("vlcLaunch", json!({"result": "starting"}));
+                    app.call("vlcLaunch", launch_json(&remote::ensure_vlc(&app.config(), &[])));
+                });
             }
         }
         "copy" => {
@@ -206,13 +238,15 @@ fn start(app: &Arc<App>) {
             Err(BindError::Other(detail)) => return app.call("fatal", json!({"code": "server", "detail": detail})),
         };
         let page_app = Arc::clone(&app);
-        let service = remote::Remote::new(config.clone(), move |who, action| {
+        let service = Arc::new(Remote::new(config.clone(), move |who, action| {
             page_app.call("action", json!({"time": remote::now_hms(), "who": who, "action": action}));
-        });
-        thread::spawn(move || remote::serve(server, Arc::new(service)));
+        }));
+        *app.remote.lock().unwrap() = Some(Arc::clone(&service));
+        let serving = Arc::clone(&service);
+        thread::spawn(move || remote::serve(server, serving));
         app.call("serverUp", Value::Null);
 
-        if !app.options.no_vlc {
+        if config.player == Player::Vlc && !app.options.no_vlc {
             app.call("vlcLaunch", json!({"result": "starting"}));
             app.call("vlcLaunch", launch_json(&remote::ensure_vlc(&config, &app.options.files)));
         }
@@ -222,7 +256,9 @@ fn start(app: &Arc<App>) {
             start_tunnel(&app, &config);
         }
         loop {
-            app.call("vlc", remote::vlc_status(&app.config(), &[]));
+            let mut status = service.status();
+            status["player"] = json!(service.player());
+            app.call("vlc", status);
             thread::sleep(Duration::from_millis(1500));
         }
     });

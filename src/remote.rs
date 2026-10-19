@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+use crate::media;
+
 const PAGE: &str = include_str!("../index.html");
 
 /// What the page may ask for -> VLC web-interface query. Nothing else is forwarded.
@@ -42,11 +44,22 @@ type Reply = Response<Cursor<Vec<u8>>>;
 /// already running before the app is left alone.
 static STARTED_VLC: Mutex<Option<Child>> = Mutex::new(None);
 
+/// Which player the page controls.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Player {
+    #[default]
+    Vlc,
+    /// Whatever plays in the system's media overlay (YouTube in a browser, Spotify, ...).
+    System,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub host: String,
     pub port: u16,
+    pub player: Player,
     pub vlc_url: String,
     pub vlc_password: String,
     pub vlc_path: String,
@@ -58,6 +71,7 @@ impl Default for Config {
         Self {
             host: "127.0.0.1".into(),
             port: 8765,
+            player: Player::default(),
             vlc_url: "http://127.0.0.1:8090".into(),
             vlc_password: String::new(),
             vlc_path: default_vlc_path().into(),
@@ -189,6 +203,8 @@ pub fn vlc_status(config: &Config, params: &[(&str, &str)]) -> Value {
         "length": data["length"].clone(),
         "volume": data["volume"].clone(),
         "title": title,
+        "source": "VLC",
+        "can": {"seek": true, "volume": true},
     })
 }
 
@@ -255,9 +271,11 @@ fn page() -> Reply {
         .with_header(header("Referrer-Policy", "no-referrer"))
 }
 
-/// The page server's state: the settings and the last action, which everyone on the page sees.
+/// The page server's state: the settings, which player the page controls, and the last
+/// action, which everyone on the page sees.
 pub struct Remote {
     config: Config,
+    player: Mutex<Player>,
     last: Mutex<Option<Value>>,
     on_action: Box<dyn Fn(&str, &str) + Send + Sync>,
 }
@@ -265,10 +283,29 @@ pub struct Remote {
 impl Remote {
     /// `on_action(who, action)` runs after each action the page triggers successfully.
     pub fn new(config: Config, on_action: impl Fn(&str, &str) + Send + Sync + 'static) -> Self {
-        Self { config, last: Mutex::new(None), on_action: Box::new(on_action) }
+        let player = Mutex::new(config.player);
+        Self { config, player, last: Mutex::new(None), on_action: Box::new(on_action) }
     }
 
-    fn with_last(&self, mut status: Value) -> Value {
+    pub fn player(&self) -> Player {
+        *self.player.lock().unwrap()
+    }
+
+    pub fn set_player(&self, player: Player) {
+        *self.player.lock().unwrap() = player;
+    }
+
+    /// The status of whichever player the page controls right now.
+    pub fn status(&self) -> Value {
+        match self.player() {
+            Player::Vlc => vlc_status(&self.config, &[]),
+            Player::System => media::status(),
+        }
+    }
+
+    /// Adds what every reply to the page carries: the player in use and the last action.
+    fn annotated(&self, mut status: Value) -> Value {
+        status["player"] = json!(self.player());
         status["last"] = self.last.lock().unwrap().clone().unwrap_or(Value::Null);
         status
     }
@@ -285,12 +322,19 @@ impl Remote {
         if who.is_empty() {
             return json_response(400, json!({"ok": false, "error": "name_required"}));
         }
-        let status = if let Some(step) = volume_step {
+        let status = if self.player() == Player::System {
+            media::act(action)
+        } else if let Some(step) = volume_step {
             let current = vlc_status(config, &[]);
             if is_ok(&current) {
                 let volume = current["volume"].as_f64().unwrap_or(0.0) as i64;
                 let target = (volume + step).clamp(0, VOLUME_MAX);
-                vlc_status(config, &[("command", "volume"), ("val", &target.to_string())])
+                let mut status = vlc_status(config, &[("command", "volume"), ("val", &target.to_string())]);
+                // VLC applies the volume a moment later, so its reply still has the old one.
+                if is_ok(&status) {
+                    status["volume"] = json!(target);
+                }
+                status
             } else {
                 current
             }
@@ -302,7 +346,7 @@ impl Remote {
             (self.on_action)(&who, action);
             *self.last.lock().unwrap() = Some(json!({"who": who, "action": action, "at": at}));
         }
-        json_response(200, self.with_last(status))
+        json_response(200, self.annotated(status))
     }
 
     fn handle(&self, request: Request) {
@@ -312,7 +356,7 @@ impl Remote {
         let response = match (request.method(), route.as_str()) {
             (Method::Get, "/" | "/index.html") => page(),
             (Method::Get, "/api/status") if !authorized => unauthorized(),
-            (Method::Get, "/api/status") => json_response(200, self.with_last(vlc_status(&self.config, &[]))),
+            (Method::Get, "/api/status") => json_response(200, self.annotated(self.status())),
             (Method::Post, _) if !authorized => unauthorized(),
             (Method::Post, route) => self.run_action(route.strip_prefix("/api/").unwrap_or(route), &request),
             _ => json_response(404, json!({"ok": false, "error": "not_found"})),
