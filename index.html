@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>تحكم VLC</title>
+<style>
+:root {
+  --bg: #0e1014;
+  --panel: #171a21;
+  --raised: #20242d;
+  --line: #2a2f3a;
+  --text: #eceef3;
+  --muted: #8d95a6;
+  --accent: #ff8a1f;
+  --accent-ink: #1b1105;
+  --ok: #3ecf8e;
+  --err: #ff6b6b;
+  --radius: 14px;
+}
+* { box-sizing: border-box; }
+html { color-scheme: dark; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  justify-content: center;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.5 system-ui, "Segoe UI", Tahoma, sans-serif;
+}
+main {
+  width: 100%;
+  max-width: 440px;
+  padding: 20px 16px 32px;
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+header { display: flex; align-items: center; justify-content: space-between; }
+h1 { margin: 0; font-size: 22px; }
+
+.pill {
+  font-size: 13px;
+  padding: 2px 12px;
+  border-radius: 99px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.pill[data-state="playing"] { color: var(--ok); }
+.pill[data-state="down"] { color: var(--err); }
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+}
+.title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar { direction: ltr; height: 8px; margin: 12px 0 6px; border-radius: 99px; background: var(--raised); overflow: hidden; }
+#fill { height: 100%; width: 0; border-radius: 99px; background: var(--accent); transition: width .4s linear; }
+.times { direction: ltr; display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+
+button {
+  font: inherit;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px 8px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform .08s, background .15s;
+}
+button:hover { background: #272c37; }
+button:active { transform: scale(.97); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Media controls keep the usual left-to-right order (back on the left, forward on the right). */
+.controls { direction: ltr; display: grid; gap: 10px; }
+.two { grid-template-columns: 1fr 1fr; }
+.four { grid-template-columns: repeat(4, 1fr); }
+.big { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 22px 8px; font-size: 18px; font-weight: 600; }
+.big svg { width: 34px; height: 34px; }
+.big.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.seek { display: grid; justify-items: center; line-height: 1.2; }
+.seek .n { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.seek .u { font-size: 12px; color: var(--muted); }
+.volume { grid-template-columns: 1fr auto 1fr; align-items: center; }
+.volume .n { font-size: 22px; font-weight: 700; }
+.volume span { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums; }
+
+label { display: block; margin-bottom: 6px; color: var(--muted); font-size: 14px; }
+input {
+  width: 100%;
+  font: inherit;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.row { display: flex; gap: 8px; }
+.row button { padding: 10px 18px; }
+.last { margin: 10px 0 0; min-height: 1.5em; color: var(--muted); font-size: 14px; }
+.banner { margin: 0; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--err); color: var(--err); background: var(--panel); }
+[hidden] { display: none !important; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>تحكم VLC</h1>
+    <span id="pill" class="pill" data-state="down">...</span>
+  </header>
+
+  <p id="banner" class="banner" hidden></p>
+
+  <form id="keybox" class="card" hidden>
+    <label for="keyin">مفتاح الدخول</label>
+    <div class="row">
+      <input id="keyin" dir="ltr" autocomplete="off" spellcheck="false">
+      <button type="submit">دخول</button>
+    </div>
+  </form>
+
+  <section class="card">
+    <div id="title" class="title">—</div>
+    <div class="bar"><div id="fill"></div></div>
+    <div class="times"><span id="cur">00:00</span><span id="len">00:00</span></div>
+  </section>
+
+  <section class="controls two">
+    <button class="big" id="b-play" data-action="play">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+      تشغيل
+    </button>
+    <button class="big" id="b-pause" data-action="pause">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
+      إيقاف
+    </button>
+  </section>
+
+  <section class="controls four">
+    <button class="seek" data-action="back60"><span class="n">−60</span><span class="u">ثانية</span></button>
+    <button class="seek" data-action="back10"><span class="n">−10</span><span class="u">ثواني</span></button>
+    <button class="seek" data-action="fwd10"><span class="n">+10</span><span class="u">ثواني</span></button>
+    <button class="seek" data-action="fwd60"><span class="n">+60</span><span class="u">ثانية</span></button>
+  </section>
+
+  <section class="controls volume">
+    <button data-action="vol_down" class="n" aria-label="خفض الصوت">−</button>
+    <span><small style="color:var(--muted)">الصوت</small><br><b id="vol">—</b></span>
+    <button data-action="vol_up" class="n" aria-label="رفع الصوت">+</button>
+  </section>
+
+  <section class="card">
+    <label for="name">اسمك</label>
+    <input id="name" maxlength="20" placeholder="يظهر لصاحب الجهاز" autocomplete="off">
+    <p id="last" class="last"></p>
+  </section>
+</main>
+
+<script>
+(() => {
+  const $ = (selector) => document.querySelector(selector);
+  const store = {
+    get(name) { try { return localStorage.getItem(name) || ""; } catch { return ""; } },
+    set(name, value) { try { localStorage.setItem(name, value); } catch {} },
+  };
+
+  const LABELS = {
+    play: "شغّل", pause: "أوقف",
+    back60: "رجّع 60 ثانية", back10: "رجّع 10 ثواني",
+    fwd10: "قدّم 10 ثواني", fwd60: "قدّم 60 ثانية",
+    vol_up: "رفع الصوت", vol_down: "خفض الصوت",
+  };
+  const STATES = { playing: "يشتغل", paused: "متوقف مؤقتاً", stopped: "متوقف" };
+  const ERRORS = {
+    unauthorized: "المفتاح غلط. اطلب الرابط الصحيح من صاحب الجهاز.",
+    vlc_down: "VLC مو شغال عند صاحب الجهاز.",
+    vlc_auth: "كلمة سر VLC في إعدادات السيرفر غلط.",
+    network: "ما قدرت أوصل للسيرفر.",
+  };
+
+  // The key travels in the URL fragment (#key), which browsers never send to the server.
+  let key = store.get("vlc-key");
+  if (location.hash.length > 1) {
+    try { key = decodeURIComponent(location.hash.slice(1)); } catch { /* keep the stored key */ }
+  }
+
+  const nameInput = $("#name");
+  nameInput.value = store.get("vlc-name");
+  nameInput.addEventListener("input", () => store.set("vlc-name", nameInput.value.trim()));
+
+  async function call(path, method = "GET") {
+    try {
+      const response = await fetch(path, {
+        method,
+        cache: "no-store",
+        headers: { "X-Key": key, "X-Name": encodeURIComponent(nameInput.value.trim()) },
+      });
+      if (response.status === 401) return { ok: false, error: "unauthorized" };
+      return await response.json();
+    } catch {
+      return { ok: false, error: "network" };
+    }
+  }
+
+  const pad = (n) => String(n).padStart(2, "0");
+  function fmt(total) {
+    const s = Math.max(0, Math.floor(total || 0));
+    const h = Math.floor(s / 3600);
+    return (h ? h + ":" : "") + pad(Math.floor((s % 3600) / 60)) + ":" + pad(s % 60);
+  }
+
+  function render(status) {
+    const banner = $("#banner");
+    const pill = $("#pill");
+    $("#keybox").hidden = status.error !== "unauthorized";
+    if (!status.ok) {
+      banner.textContent = ERRORS[status.error] || "صار خطأ غير متوقع.";
+      banner.hidden = false;
+      pill.textContent = "غير متصل";
+      pill.dataset.state = "down";
+      return;
+    }
+    store.set("vlc-key", key);
+    banner.hidden = true;
+    pill.textContent = STATES[status.state] || status.state;
+    pill.dataset.state = status.state;
+    $("#title").textContent = status.title || "ما فيه شي يشتغل";
+    $("#cur").textContent = fmt(status.time);
+    $("#len").textContent = fmt(status.length);
+    $("#fill").style.width = status.length > 0 ? Math.min(100, (status.time / status.length) * 100) + "%" : "0%";
+    $("#vol").textContent = Math.round((status.volume || 0) / 2.56) + "%"; // VLC: 256 = 100%
+    $("#b-play").classList.toggle("on", status.state === "playing");
+    $("#b-pause").classList.toggle("on", status.state === "paused");
+    const last = status.last;
+    $("#last").textContent = last ? `آخر إجراء: ${last.who || "أحد الشباب"} — ${LABELS[last.action] || last.action}` : "";
+  }
+
+  async function poll() {
+    if (!key) {
+      $("#keybox").hidden = false;
+      return;
+    }
+    if (!document.hidden) render(await call("/api/status"));
+  }
+
+  document.querySelectorAll("[data-action]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (!key) return poll();
+      render(await call("/api/" + button.dataset.action, "POST"));
+    });
+  });
+
+  $("#keybox").addEventListener("submit", (event) => {
+    event.preventDefault();
+    key = $("#keyin").value.trim();
+    poll();
+  });
+
+  document.addEventListener("visibilitychange", poll);
+  setInterval(poll, 2000);
+  poll();
+})();
+</script>
+</body>
+</html>

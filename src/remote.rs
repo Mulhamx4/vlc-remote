@@ -1,0 +1,654 @@
+//! Everything the remote does, without a user interface: the settings file, VLC's web
+//! interface, the page server for friends and the Cloudflare tunnel. The window
+//! (`gui.rs`) and the console mode (`main.rs`) are thin front-ends over this.
+//!
+//! The page talks to this server and this server talks to VLC, so the VLC password never
+//! leaves the machine and only the actions in `ACTIONS` and `VOLUME_STEPS` can be triggered.
+
+use std::env;
+use std::fmt;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+const PAGE: &str = include_str!("../index.html");
+
+/// What the page may ask for -> VLC web-interface query. Nothing else is forwarded.
+const ACTIONS: &[(&str, &[(&str, &str)])] = &[
+    ("play", &[("command", "pl_forceresume")]),
+    ("pause", &[("command", "pl_forcepause")]),
+    ("back60", &[("command", "seek"), ("val", "-60S")]),
+    ("back10", &[("command", "seek"), ("val", "-10S")]),
+    ("fwd10", &[("command", "seek"), ("val", "+10S")]),
+    ("fwd60", &[("command", "seek"), ("val", "+60S")]),
+];
+/// VLC's volume scale is 0..512 where 256 is 100%; never let the page go above 100%.
+const VOLUME_STEPS: &[(&str, i64)] = &[("vol_up", 20), ("vol_down", -20)];
+const VOLUME_MAX: i64 = 256;
+
+type Reply = Response<Cursor<Vec<u8>>>;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub host: String,
+    pub port: u16,
+    pub vlc_url: String,
+    pub vlc_password: String,
+    pub vlc_path: String,
+    pub access_key: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port: 8765,
+            vlc_url: "http://127.0.0.1:8090".into(),
+            vlc_password: String::new(),
+            vlc_path: default_vlc_path().into(),
+            access_key: String::new(),
+        }
+    }
+}
+
+impl Config {
+    /// The friends page on this PC, with the key, for trying it out.
+    pub fn local_link(&self) -> String {
+        format!("http://{}:{}/#{}", self.host, self.port, self.access_key)
+    }
+}
+
+fn default_vlc_path() -> &'static str {
+    if cfg!(windows) {
+        r"C:\Program Files\VideoLAN\VLC\vlc.exe"
+    } else if cfg!(target_os = "macos") {
+        "/Applications/VLC.app/Contents/MacOS/VLC"
+    } else {
+        "/usr/bin/vlc"
+    }
+}
+
+/// The settings file lives in the system's per-user settings folder.
+pub fn config_path() -> PathBuf {
+    if let Some(path) = env::var_os("VLC_REMOTE_CONFIG") {
+        return path.into();
+    }
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let base = if cfg!(windows) {
+        env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        home.map(|home| home.join("Library").join("Application Support"))
+    } else {
+        env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.map(|home| home.join(".config")))
+    };
+    base.unwrap_or_else(|| PathBuf::from("."))
+        .join("vlc-remote")
+        .join("config.json")
+}
+
+/// Reads the settings file, creating it (and the access key) when missing. The VLC
+/// password may still be empty: each front-end asks for it in its own way.
+pub fn load_config(path: &Path) -> Result<Config, String> {
+    let existed = path.exists();
+    let mut config: Config = if existed {
+        let text = fs::read_to_string(path)
+            .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+        serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|error| format!("{} is not valid JSON: {error}", path.display()))?
+    } else {
+        Config::default()
+    };
+    if config.access_key.is_empty() || !existed {
+        if config.access_key.is_empty() {
+            let mut bytes = [0u8; 16];
+            getrandom::getrandom(&mut bytes)
+                .map_err(|error| format!("Could not create an access key: {error}"))?;
+            config.access_key = URL_SAFE_NO_PAD.encode(bytes);
+        }
+        save_config(path, &config)?;
+    }
+    Ok(config)
+}
+
+pub fn save_config(path: &Path, config: &Config) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+    }
+    let text = serde_json::to_string_pretty(config).expect("config serializes");
+    fs::write(path, text).map_err(|error| format!("Could not write {}: {error}", path.display()))
+}
+
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build())
+}
+
+/// Percent-encodes everything except unreserved characters (so "+10S" becomes "%2B10S").
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (byte as char).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+pub fn is_ok(status: &Value) -> bool {
+    status["ok"] == true
+}
+
+/// Ask VLC for its status, optionally running a command first (status.json does both).
+pub fn vlc_status(config: &Config, params: &[(&str, &str)]) -> Value {
+    let mut url = format!("{}/requests/status.json", config.vlc_url.trim_end_matches('/'));
+    if !params.is_empty() {
+        let query: Vec<String> = params
+            .iter()
+            .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
+            .collect();
+        url = format!("{url}?{}", query.join("&"));
+    }
+    let auth = format!("Basic {}", STANDARD.encode(format!(":{}", config.vlc_password)));
+    let data = match agent().get(&url).set("Authorization", &auth).call() {
+        Ok(response) => response
+            .into_string()
+            .ok()
+            .and_then(|body| serde_json::from_str::<Value>(&body).ok()),
+        Err(ureq::Error::Status(401, _)) => return json!({"ok": false, "error": "vlc_auth"}),
+        Err(_) => None,
+    };
+    let Some(data) = data else {
+        return json!({"ok": false, "error": "vlc_down"});
+    };
+    let meta = &data["information"]["category"]["meta"];
+    let title = [&meta["title"], &meta["filename"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|title| !title.is_empty())
+        .unwrap_or("");
+    json!({
+        "ok": true,
+        "state": data["state"].clone(),
+        "time": data["time"].clone(),
+        "length": data["length"].clone(),
+        "volume": data["volume"].clone(),
+        "title": title,
+    })
+}
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid header")
+}
+
+fn header_value<'a>(request: &'a Request, name: &'static str) -> &'a str {
+    request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv(name))
+        .map(|header| header.value.as_str())
+        .unwrap_or("")
+}
+
+/// Compares the whole key every time so the response time does not hint at how much matched.
+fn keys_match(sent: &str, expected: &str) -> bool {
+    sent.len() == expected.len()
+        && sent.bytes().zip(expected.bytes()).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = text.get(i + 1..i + 3).filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        match (bytes[i], hex) {
+            (b'%', Some(hex)) => {
+                out.push(u8::from_str_radix(hex, 16).expect("checked hex digits"));
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The name the page sends (percent-encoded), without control characters and at most 20 long.
+fn clean_name(raw: &str) -> String {
+    let name: String = String::from_utf8_lossy(&percent_decode(raw))
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    name.trim().chars().take(20).collect()
+}
+
+fn json_response(code: u16, body: Value) -> Reply {
+    Response::from_string(body.to_string())
+        .with_status_code(code)
+        .with_header(header("Content-Type", "application/json"))
+        .with_header(header("Cache-Control", "no-store"))
+}
+
+fn page() -> Reply {
+    Response::from_string(PAGE)
+        .with_header(header("Content-Type", "text/html; charset=utf-8"))
+        .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("Referrer-Policy", "no-referrer"))
+}
+
+/// The page server's state: the settings and the last action, which everyone on the page sees.
+pub struct Remote {
+    config: Config,
+    last: Mutex<Option<Value>>,
+    on_action: Box<dyn Fn(&str, &str) + Send + Sync>,
+}
+
+impl Remote {
+    /// `on_action(who, action)` runs after each action the page triggers successfully.
+    pub fn new(config: Config, on_action: impl Fn(&str, &str) + Send + Sync + 'static) -> Self {
+        Self { config, last: Mutex::new(None), on_action: Box::new(on_action) }
+    }
+
+    fn with_last(&self, mut status: Value) -> Value {
+        status["last"] = self.last.lock().unwrap().clone().unwrap_or(Value::Null);
+        status
+    }
+
+    fn run_action(&self, action: &str, request: &Request) -> Reply {
+        let config = &self.config;
+        let status = if let Some(&(_, step)) = VOLUME_STEPS.iter().find(|(name, _)| *name == action) {
+            let current = vlc_status(config, &[]);
+            if is_ok(&current) {
+                let volume = current["volume"].as_f64().unwrap_or(0.0) as i64;
+                let target = (volume + step).clamp(0, VOLUME_MAX);
+                vlc_status(config, &[("command", "volume"), ("val", &target.to_string())])
+            } else {
+                current
+            }
+        } else if let Some(&(_, params)) = ACTIONS.iter().find(|(name, _)| *name == action) {
+            vlc_status(config, params)
+        } else {
+            return json_response(404, json!({"ok": false, "error": "unknown_action"}));
+        };
+        if is_ok(&status) {
+            let who = clean_name(header_value(request, "X-Name"));
+            let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            (self.on_action)(&who, action);
+            *self.last.lock().unwrap() = Some(json!({"who": who, "action": action, "at": at}));
+        }
+        json_response(200, self.with_last(status))
+    }
+
+    fn handle(&self, request: Request) {
+        let route = request.url().split('?').next().unwrap_or_default().to_string();
+        let authorized = keys_match(header_value(&request, "X-Key"), &self.config.access_key);
+        let unauthorized = || json_response(401, json!({"ok": false, "error": "unauthorized"}));
+        let response = match (request.method(), route.as_str()) {
+            (Method::Get, "/" | "/index.html") => page(),
+            (Method::Get, "/api/status") if !authorized => unauthorized(),
+            (Method::Get, "/api/status") => json_response(200, self.with_last(vlc_status(&self.config, &[]))),
+            (Method::Post, _) if !authorized => unauthorized(),
+            (Method::Post, route) => self.run_action(route.strip_prefix("/api/").unwrap_or(route), &request),
+            _ => json_response(404, json!({"ok": false, "error": "not_found"})),
+        };
+        let _ = request.respond(response);
+    }
+}
+
+pub enum BindError {
+    InUse(u16),
+    Other(String),
+}
+
+impl fmt::Display for BindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InUse(port) => write!(
+                f,
+                "Port {port} is already in use. Is VLC Remote already running? Close that window and try again."
+            ),
+            Self::Other(detail) => write!(f, "Could not start the server: {detail}"),
+        }
+    }
+}
+
+pub fn bind(config: &Config) -> Result<Server, BindError> {
+    Server::http((config.host.as_str(), config.port)).map_err(|error| {
+        match error.downcast_ref::<io::Error>().map(io::Error::kind) {
+            Some(io::ErrorKind::AddrInUse) => BindError::InUse(config.port),
+            _ => BindError::Other(error.to_string()),
+        }
+    })
+}
+
+/// Answers the page until the process ends, one thread per request.
+pub fn serve(server: Server, remote: Arc<Remote>) {
+    for request in server.incoming_requests() {
+        let remote = Arc::clone(&remote);
+        thread::spawn(move || remote.handle(request));
+    }
+}
+
+/// What happened when making sure VLC is up, or when opening a video in it.
+pub enum VlcLaunch {
+    /// A VLC with the web interface was already running; any files given were not opened.
+    Reused { files_ignored: bool },
+    Started,
+    Opened,
+    WrongPassword,
+    NotFound,
+    Failed(String),
+    NotAnswering,
+}
+
+fn find_vlc(config: &Config) -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from(&config.vlc_path)];
+    if cfg!(windows) {
+        candidates.push(r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe".into());
+    }
+    if cfg!(target_os = "macos") {
+        if let Some(home) = env::var_os("HOME") {
+            candidates.push(PathBuf::from(home).join("Applications/VLC.app/Contents/MacOS/VLC"));
+        }
+    }
+    let program = if cfg!(windows) { "vlc.exe" } else { "vlc" };
+    candidates.extend(env::var_os("PATH").iter().flat_map(env::split_paths).map(|dir| dir.join(program)));
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn host_and_port(url: &str) -> (String, u16) {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    match authority.rsplit_once(':') {
+        Some((host, port)) => (host.to_string(), port.parse().unwrap_or(8080)),
+        None => (authority.to_string(), 8080),
+    }
+}
+
+/// Make sure a VLC with the web interface is up, starting one (with `files`) if needed.
+pub fn ensure_vlc(config: &Config, files: &[String]) -> VlcLaunch {
+    let status = vlc_status(config, &[]);
+    if is_ok(&status) {
+        return VlcLaunch::Reused { files_ignored: !files.is_empty() };
+    }
+    if status["error"] == "vlc_auth" {
+        return VlcLaunch::WrongPassword;
+    }
+    let Some(exe) = find_vlc(config) else {
+        return VlcLaunch::NotFound;
+    };
+    let (host, port) = host_and_port(&config.vlc_url);
+    let mut command = Command::new(&exe);
+    // Lets this VLC open next to one that is already running. macOS builds have no such option.
+    if cfg!(any(windows, target_os = "linux")) {
+        command.arg("--no-one-instance");
+    }
+    let started = command
+        .args(["--extraintf", "http", "--http-host", &host, "--http-port", &port.to_string()])
+        .args(["--http-password", &config.vlc_password])
+        .args(files)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Err(error) = started {
+        return VlcLaunch::Failed(format!("{}: {error}", exe.display()));
+    }
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(500));
+        if is_ok(&vlc_status(config, &[])) {
+            return VlcLaunch::Started;
+        }
+    }
+    VlcLaunch::NotAnswering
+}
+
+/// Opens a video in the VLC we control, starting VLC with it when it is not running.
+pub fn open_video(config: &Config, path: &Path) -> VlcLaunch {
+    let file = path.to_string_lossy().into_owned();
+    if is_ok(&vlc_status(config, &[])) {
+        let status = vlc_status(config, &[("command", "in_play"), ("input", &file)]);
+        return if is_ok(&status) { VlcLaunch::Opened } else { VlcLaunch::Failed("VLC did not take the file".into()) };
+    }
+    match ensure_vlc(config, &[file]) {
+        VlcLaunch::Started => VlcLaunch::Opened,
+        other => other,
+    }
+}
+
+/// Console helpers (cloudflared, clip, cmd) would otherwise flash a black window next to the app.
+fn hidden(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Puts the child in a job that Windows closes when this process ends, however it ends,
+/// so a public tunnel never outlives the app.
+#[cfg(windows)]
+fn close_with_this_process(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    // The job handle is created once and left open until the process exits.
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if !job.is_null() {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+        }
+        job as usize
+    });
+    if job != 0 {
+        unsafe {
+            AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn close_with_this_process(_child: &Child) {}
+
+/// The quick-tunnel address in a cloudflared log line. cloudflared also logs
+/// https://api.trycloudflare.com/... when something fails; that is not our link.
+fn tunnel_link(line: &str) -> Option<String> {
+    const SUFFIX: &str = ".trycloudflare.com";
+    let mut rest = line;
+    while let Some(start) = rest.find("https://") {
+        rest = &rest[start + "https://".len()..];
+        let host: String = rest
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '.')
+            .collect();
+        if let Some(name) = host.strip_suffix(SUFFIX) {
+            if !name.is_empty() && !name.contains('.') && name != "api" {
+                return Some(format!("https://{host}"));
+            }
+        }
+    }
+    None
+}
+
+pub fn install_hint() -> &'static str {
+    if cfg!(windows) {
+        "winget install Cloudflare.cloudflared"
+    } else if cfg!(target_os = "macos") {
+        "brew install cloudflared"
+    } else {
+        "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
+    }
+}
+
+/// Runs a Cloudflare quick tunnel to the page. `on_link` gets the full friends link once the
+/// tunnel is up and `on_closed` runs if cloudflared stops. None means cloudflared is missing.
+pub fn start_tunnel(
+    port: u16,
+    key: &str,
+    on_link: impl Fn(String) + Send + 'static,
+    on_closed: impl FnOnce() + Send + 'static,
+) -> Option<Child> {
+    let mut child = hidden(
+        Command::new("cloudflared")
+            .args(["tunnel", "--url", &format!("http://127.0.0.1:{port}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped()),
+    )
+    .spawn()
+    .ok()?;
+    close_with_this_process(&child);
+    let stderr = child.stderr.take()?;
+    let key = key.to_string();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = Vec::new();
+        let mut announced = false;
+        // Keep draining after the link is found so cloudflared never blocks on a full pipe.
+        while matches!(reader.read_until(b'\n', &mut line), Ok(read) if read > 0) {
+            if !announced {
+                if let Some(base) = tunnel_link(&String::from_utf8_lossy(&line)) {
+                    on_link(format!("{base}/#{key}"));
+                    announced = true;
+                }
+            }
+            line.clear();
+        }
+        on_closed();
+    });
+    Some(child)
+}
+
+pub fn copy_to_clipboard(text: &str) -> bool {
+    let tools: &[(&str, &[&str])] = if cfg!(windows) {
+        &[("clip", &[])]
+    } else if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else {
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
+    };
+    tools.iter().any(|(program, args)| {
+        let child = hidden(
+            Command::new(program)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .spawn();
+        child
+            .and_then(|mut child| {
+                child.stdin.take().expect("piped stdin").write_all(text.as_bytes())?;
+                child.wait()
+            })
+            .is_ok_and(|status| status.success())
+    })
+}
+
+/// Opens a web link in the default browser.
+pub fn open_url(url: &str) {
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", "", url]);
+        command
+    } else if cfg!(target_os = "macos") {
+        let mut command = Command::new("open");
+        command.arg(url);
+        command
+    } else {
+        let mut command = Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    let _ = hidden(&mut command).spawn();
+}
+
+/// Shows a folder in the system's file manager.
+pub fn open_folder(path: &Path) {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = Command::new(program).arg(path).spawn();
+}
+
+/// The local time as HH:MM:SS, for the activity log.
+pub fn now_hms() -> String {
+    chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_link_ignores_api_and_plain_lines() {
+        assert_eq!(tunnel_link(r#"ERR Post "https://api.trycloudflare.com/tunnel": EOF"#), None);
+        assert_eq!(tunnel_link("INF Requesting new quick Tunnel on trycloudflare.com..."), None);
+        assert_eq!(tunnel_link("see https://example.com/docs"), None);
+    }
+
+    #[test]
+    fn tunnel_link_finds_the_quick_tunnel() {
+        let line = "INF |  https://quiet-lake-1234.trycloudflare.com  |";
+        assert_eq!(tunnel_link(line).as_deref(), Some("https://quiet-lake-1234.trycloudflare.com"));
+    }
+
+    #[test]
+    fn encode_escapes_plus_for_seek() {
+        assert_eq!(encode("+10S"), "%2B10S");
+        assert_eq!(encode("pl_forcepause"), "pl_forcepause");
+    }
+
+    #[test]
+    fn clean_name_decodes_arabic_and_strips_controls() {
+        assert_eq!(clean_name("%D8%B3%D8%A7%D8%B1%D8%A9"), "سارة");
+        assert_eq!(clean_name(&format!("a%01b{}", "x".repeat(40))), format!("ab{}", "x".repeat(18)));
+        assert_eq!(clean_name("100%"), "100%");
+        assert_eq!(clean_name("%G1"), "%G1");
+    }
+
+    #[test]
+    fn keys_must_match_exactly() {
+        assert!(keys_match("abc123", "abc123"));
+        assert!(!keys_match("abc124", "abc123"));
+        assert!(!keys_match("abc", "abc123"));
+        assert!(!keys_match("", "abc123"));
+    }
+
+    #[test]
+    fn host_and_port_from_vlc_url() {
+        assert_eq!(host_and_port("http://127.0.0.1:8090"), ("127.0.0.1".to_string(), 8090));
+        assert_eq!(host_and_port("http://localhost/"), ("localhost".to_string(), 8080));
+    }
+}

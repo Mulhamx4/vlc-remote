@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>VLC Remote</title>
+<style>
+/* Fluent (Windows 11) tokens. The page sits on the window's Mica backdrop, so cards are
+   translucent layers rather than solid colors. */
+:root {
+  color-scheme: light dark;
+  --text: #1a1a1a;
+  --text-2: #5f5f5f;
+  --card: rgba(255, 255, 255, 0.72);
+  --card-border: rgba(0, 0, 0, 0.07);
+  --control: rgba(255, 255, 255, 0.76);
+  --control-hover: rgba(249, 249, 249, 0.55);
+  --control-border: rgba(0, 0, 0, 0.07);
+  --control-bottom: rgba(0, 0, 0, 0.16);
+  --accent: #005fb8;
+  --accent-hover: #196ebf;
+  --on-accent: #ffffff;
+  --track: rgba(0, 0, 0, 0.1);
+  --solid: #f3f3f3;
+  --ok: #0f7b0f;
+  --ok-bg: #dff6dd;
+  --warn-bg: #fff4ce;
+  --err: #c42b1c;
+  --err-bg: #fde7e9;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #ffffff;
+    --text-2: rgba(255, 255, 255, 0.72);
+    --card: rgba(255, 255, 255, 0.05);
+    --card-border: rgba(255, 255, 255, 0.07);
+    --control: rgba(255, 255, 255, 0.06);
+    --control-hover: rgba(255, 255, 255, 0.09);
+    --control-border: rgba(255, 255, 255, 0.07);
+    --control-bottom: rgba(255, 255, 255, 0.03);
+    --accent: #60cdff;
+    --accent-hover: #5abce9;
+    --on-accent: #000000;
+    --track: rgba(255, 255, 255, 0.14);
+    --solid: #202020;
+    --ok: #6ccb5f;
+    --ok-bg: #393d1b;
+    --warn-bg: #433519;
+    --err: #ff99a4;
+    --err-bg: #442726;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body {
+  background: transparent;
+  color: var(--text);
+  font: 14px/20px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+.no-mica body { background: var(--solid); }
+[data-platform="macos"] body { font-family: -apple-system, system-ui, sans-serif; }
+[data-platform="linux"] body { font-family: Cantarell, "Noto Sans", "Noto Sans Arabic", system-ui, sans-serif; }
+
+main { padding: 20px; display: grid; gap: 12px; }
+#content { display: grid; gap: 12px; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+h1 { margin: 0; font: 600 20px/28px "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+.status { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; }
+.status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--text-2); }
+.status[data-state="ready"]::before { background: var(--ok); }
+.status[data-state="error"]::before { background: var(--err); }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  display: grid;
+  gap: 10px;
+}
+.card h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.muted { color: var(--text-2); font-size: 12px; line-height: 16px; margin: 0; }
+.row { display: flex; gap: 8px; align-items: center; }
+.grow { flex: 1; min-width: 0; }
+
+button {
+  font: inherit;
+  color: var(--text);
+  background: var(--control);
+  border: 1px solid var(--control-border);
+  border-bottom-color: var(--control-bottom);
+  border-radius: 4px;
+  min-height: 32px;
+  padding: 4px 14px;
+  cursor: default;
+  white-space: nowrap;
+}
+button:hover { background: var(--control-hover); }
+button:active { opacity: 0.78; }
+button:disabled { opacity: 0.45; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
+button.accent { background: var(--accent); border-color: transparent; color: var(--on-accent); }
+button.accent:hover { background: var(--accent-hover); }
+button.subtle { background: transparent; border-color: transparent; }
+button.subtle:hover { background: var(--control); }
+
+input {
+  font: inherit;
+  color: var(--text);
+  background: var(--control);
+  border: 1px solid var(--control-border);
+  border-bottom-color: var(--text-2);
+  border-radius: 4px;
+  min-height: 32px;
+  padding: 4px 10px;
+  width: 100%;
+  user-select: text;
+  -webkit-user-select: text;
+}
+input:focus { outline: none; border-bottom: 2px solid var(--accent); }
+
+.link {
+  direction: ltr;
+  text-align: left;
+  font: 12.5px/30px "Cascadia Mono", Consolas, monospace;
+  background: var(--control);
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+  padding: 0 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: all;
+  -webkit-user-select: all;
+}
+.bar { border-radius: 4px; padding: 8px 12px; font-size: 13px; line-height: 18px; }
+.bar.info { background: var(--control); }
+.bar.ok { background: var(--ok-bg); }
+.bar.warn { background: var(--warn-bg); }
+.bar.err { background: var(--err-bg); }
+.bar code {
+  direction: ltr;
+  unicode-bidi: isolate;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  user-select: all;
+  -webkit-user-select: all;
+}
+
+.title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.progress { direction: ltr; height: 4px; border-radius: 2px; background: var(--track); overflow: hidden; }
+.progress > div { height: 100%; width: 0; background: var(--accent); border-radius: 2px; transition: width 0.4s linear; }
+.times { direction: ltr; display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+
+.log { list-style: none; margin: 0; padding: 0; max-height: 200px; overflow-y: auto; }
+.log li { display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--card-border); }
+.log li:last-child { border-bottom: 0; }
+.log time { direction: ltr; color: var(--text-2); font-variant-numeric: tabular-nums; }
+
+footer { display: flex; gap: 4px; flex-wrap: wrap; }
+[hidden] { display: none !important; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>ريموت VLC</h1>
+    <span id="status" class="status" data-state="starting">جاري التشغيل…</span>
+  </header>
+
+  <div id="fatal" class="bar err" hidden></div>
+
+  <form id="setup" class="card" hidden>
+    <h2>أول مرة</h2>
+    <p class="muted">اختر كلمة سر لواجهة VLC. تنحفظ في ملف الإعدادات وما تحتاج تكتبها مرة ثانية.</p>
+    <input id="password" type="password" autocomplete="new-password" placeholder="حروف وأرقام" dir="ltr">
+    <div class="row"><button class="accent" type="submit">حفظ وتشغيل</button></div>
+  </form>
+
+  <div id="content" hidden>
+    <section class="card">
+      <h2>رابط الشباب</h2>
+      <div class="row">
+        <div id="link" class="link grow">—</div>
+        <button id="copy" class="accent" disabled>نسخ</button>
+      </div>
+      <div id="tunnel-note" class="bar info">جاري تجهيز الرابط العام…</div>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <h2 class="grow">VLC</h2>
+        <span id="vlc-state" class="muted">—</span>
+      </div>
+      <div id="title" class="title" dir="auto">—</div>
+      <div class="progress"><div id="fill"></div></div>
+      <div class="times muted"><span id="cur">00:00</span><span id="len">00:00</span></div>
+      <div id="vlc-note" class="bar info" hidden></div>
+      <div class="row"><button id="pick">اختيار فيديو…</button></div>
+    </section>
+
+    <section class="card">
+      <h2>آخر الأحداث</h2>
+      <ul id="log" class="log"></ul>
+      <p id="log-empty" class="muted">ما أحد ضغط شي للحين.</p>
+    </section>
+
+    <footer>
+      <button class="subtle" id="open-page">جرّب الصفحة</button>
+      <button class="subtle" id="open-settings">ملف الإعدادات</button>
+    </footer>
+  </div>
+</main>
+
+<script>
+(() => {
+  const $ = (selector) => document.querySelector(selector);
+  const send = (cmd, value = "") => window.ipc.postMessage(JSON.stringify({ cmd, value }));
+
+  const LABELS = {
+    play: "شغّل", pause: "أوقف",
+    back60: "رجّع 60 ثانية", back10: "رجّع 10 ثواني",
+    fwd10: "قدّم 10 ثواني", fwd60: "قدّم 60 ثانية",
+    vol_up: "رفع الصوت", vol_down: "خفض الصوت",
+  };
+  const STATES = { playing: "يشتغل", paused: "متوقف مؤقتاً", stopped: "متوقف" };
+  const VLC_ERRORS = { vlc_down: "VLC مو شغال", vlc_auth: "كلمة سر VLC ما تطابق الإعدادات" };
+
+  const pad = (n) => String(n).padStart(2, "0");
+  function fmt(total) {
+    const s = Math.max(0, Math.floor(total || 0));
+    const h = Math.floor(s / 3600);
+    return (h ? h + ":" : "") + pad(Math.floor((s % 3600) / 60)) + ":" + pad(s % 60);
+  }
+
+  function note(el, kind, text, code) {
+    el.className = `bar ${kind}`;
+    el.textContent = text;
+    if (code) {
+      const c = document.createElement("code");
+      c.textContent = code;
+      el.append(" ", c);
+    }
+    el.hidden = false;
+  }
+
+  let vlcNoteTimer;
+  function vlcNote(kind, text, sticky) {
+    const el = $("#vlc-note");
+    note(el, kind, text);
+    clearTimeout(vlcNoteTimer);
+    if (!sticky) vlcNoteTimer = setTimeout(() => { el.hidden = true; }, 6000);
+  }
+
+  function setStatus(state, text) {
+    const el = $("#status");
+    el.dataset.state = state;
+    el.textContent = text;
+  }
+
+  window.app = {
+    init(s) {
+      document.documentElement.dataset.platform = s.platform;
+      document.documentElement.classList.toggle("no-mica", !s.mica);
+      $("#setup").hidden = !s.needsPassword;
+      $("#content").hidden = s.needsPassword;
+      if (s.needsPassword) {
+        setStatus("starting", "يحتاج إعداد");
+        $("#password").focus();
+      }
+    },
+
+    serverUp() {
+      setStatus("ready", "شغّال");
+    },
+
+    fatal(f) {
+      const messages = {
+        port_in_use: `البرنامج شغّال في نافذة ثانية (المنفذ ${f.port} مشغول). سكّرها وافتح البرنامج من جديد.`,
+        server: `ما قدرت أشغّل السيرفر: ${f.detail}`,
+        settings: `ما قدرت أحفظ الإعدادات: ${f.detail}`,
+      };
+      note($("#fatal"), "err", messages[f.code] || String(f.detail || f.code));
+      setStatus("error", "متوقف");
+    },
+
+    tunnel(t) {
+      const el = $("#tunnel-note");
+      const copy = $("#copy");
+      copy.disabled = t.state !== "ready";
+      if (t.state !== "ready") $("#link").textContent = "—";
+      switch (t.state) {
+        case "starting":
+          note(el, "info", "جاري تجهيز الرابط العام…");
+          break;
+        case "ready":
+          $("#link").textContent = t.link;
+          note(el, "ok", t.copied
+            ? "الرابط جاهز وانسخ للحافظة. الصقه للشباب في ديسكورد."
+            : "الرابط جاهز. اضغط نسخ وأرسله للشباب.");
+          break;
+        case "missing":
+          note(el, "warn", "cloudflared مو مثبت، فما فيه رابط عام. ثبّته بهالأمر وأعد تشغيل البرنامج:", t.hint);
+          break;
+        case "off":
+          note(el, "info", "الرابط العام مطفي، والصفحة تشتغل على جهازك بس.");
+          break;
+        case "closed":
+          note(el, "err", "انقطع النفق والرابط ما عاد يشتغل. أعد تشغيل البرنامج عشان رابط جديد.");
+          break;
+      }
+    },
+
+    copied(ok) {
+      note($("#tunnel-note"), ok ? "ok" : "err",
+        ok ? "تم نسخ الرابط." : "ما قدرت أنسخ الرابط. حدده وانسخه بنفسك.");
+    },
+
+    vlc(s) {
+      if (!s.ok) {
+        $("#vlc-state").textContent = VLC_ERRORS[s.error] || "غير متصل";
+        $("#title").textContent = "—";
+        $("#cur").textContent = $("#len").textContent = "00:00";
+        $("#fill").style.width = "0%";
+        return;
+      }
+      $("#vlc-state").textContent = STATES[s.state] || s.state;
+      $("#title").textContent = s.title || "ما فيه شي يشتغل";
+      $("#cur").textContent = fmt(s.time);
+      $("#len").textContent = fmt(s.length);
+      $("#fill").style.width = s.length > 0 ? Math.min(100, (s.time / s.length) * 100) + "%" : "0%";
+    },
+
+    vlcLaunch(r) {
+      switch (r.result) {
+        case "starting": return vlcNote("info", "جاري فتح VLC…", true);
+        case "opening": return vlcNote("info", "جاري فتح الفيديو…", true);
+        case "reused": return vlcNote("info", r.filesIgnored
+          ? "VLC كان مفتوح والبرنامج يستخدمه. افتح الفيديو من نافذته أو من زر اختيار فيديو."
+          : "VLC كان مفتوح والبرنامج يستخدمه.");
+        case "started": return vlcNote("ok", "انفتح VLC.");
+        case "opened": return vlcNote("ok", "انفتح الفيديو في VLC.");
+        case "wrong_password": return vlcNote("err", "فيه VLC مفتوح بكلمة سر ثانية. سكّره وأعد تشغيل البرنامج.", true);
+        case "not_found": return vlcNote("err", "ما لقيت VLC. ثبّته من videolan.org أو عدّل vlc_path في ملف الإعدادات.", true);
+        case "failed": return vlcNote("err", `ما قدرت أفتح VLC: ${r.detail}`, true);
+        case "not_answering": return vlcNote("warn", "انفتح VLC بس واجهته ما ردّت للحين. شيّك على نافذة VLC.", true);
+      }
+    },
+
+    action(a) {
+      const li = document.createElement("li");
+      const time = document.createElement("time");
+      time.textContent = a.time;
+      const who = document.createElement("span");
+      who.className = "grow";
+      who.textContent = a.who || "أحد الشباب";
+      const what = document.createElement("span");
+      what.textContent = LABELS[a.action] || a.action;
+      li.append(time, who, what);
+      const log = $("#log");
+      log.prepend(li);
+      while (log.children.length > 50) log.lastElementChild.remove();
+      $("#log-empty").hidden = true;
+    },
+  };
+
+  $("#setup").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const password = $("#password").value.trim();
+    if (!password) return;
+    $("#setup").hidden = true;
+    $("#content").hidden = false;
+    setStatus("starting", "جاري التشغيل…");
+    send("setPassword", password);
+  });
+  $("#copy").addEventListener("click", () => send("copy"));
+  $("#pick").addEventListener("click", () => send("pickVideo"));
+  $("#open-page").addEventListener("click", () => send("openPage"));
+  $("#open-settings").addEventListener("click", () => send("openSettings"));
+  // An app window, not a browser: no Back/Reload/Inspect menu except where text can be copied.
+  document.addEventListener("contextmenu", (event) => {
+    if (!event.target.closest(".link, input, code")) event.preventDefault();
+  });
+
+  send("ready");
+})();
+</script>
+</body>
+</html>

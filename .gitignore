@@ -1,0 +1,4 @@
+/target
+/vlc-remote.exe
+config.json
+__pycache__/
