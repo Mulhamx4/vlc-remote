@@ -38,6 +38,10 @@ const VOLUME_MAX: i64 = 256;
 
 type Reply = Response<Cursor<Vec<u8>>>;
 
+/// The VLC this app started, so it can be closed together with the app. A VLC that was
+/// already running before the app is left alone.
+static STARTED_VLC: Mutex<Option<Child>> = Mutex::new(None);
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -413,9 +417,13 @@ pub fn ensure_vlc(config: &Config, files: &[String]) -> VlcLaunch {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    if let Err(error) = started {
-        return VlcLaunch::Failed(format!("{}: {error}", exe.display()));
-    }
+    let child = match started {
+        Ok(child) => child,
+        Err(error) => return VlcLaunch::Failed(format!("{}: {error}", exe.display())),
+    };
+    // close_vlc() closes it politely when the app closes; the job also ends it if the app is killed.
+    close_with_this_process(&child);
+    *STARTED_VLC.lock().unwrap() = Some(child);
     for _ in 0..20 {
         thread::sleep(Duration::from_millis(500));
         if is_ok(&vlc_status(config, &[])) {
@@ -438,6 +446,55 @@ pub fn open_video(config: &Config, path: &Path) -> VlcLaunch {
     }
 }
 
+/// Closes the VLC this app started: first by asking its window to close (so VLC exits the
+/// normal way and keeps its settings), then by force after 3 seconds.
+pub fn close_vlc() {
+    let Some(mut child) = STARTED_VLC.lock().unwrap().take() else {
+        return;
+    };
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return; // already closed by the user
+    }
+    ask_to_close(child.id());
+    for _ in 0..30 {
+        thread::sleep(Duration::from_millis(100));
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Posts WM_CLOSE to the visible top-level windows of a process, like clicking their X button.
+#[cfg(windows)]
+fn ask_to_close(pid: u32) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+    };
+    use windows_sys::core::BOOL;
+
+    unsafe extern "system" fn close_if_owned(window: HWND, pid: LPARAM) -> BOOL {
+        let mut owner = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(window, &mut owner);
+            if owner == pid as u32 && IsWindowVisible(window) != 0 {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+        }
+        1 // keep enumerating
+    }
+    unsafe {
+        EnumWindows(Some(close_if_owned), pid as LPARAM);
+    }
+}
+
+#[cfg(not(windows))]
+fn ask_to_close(pid: u32) {
+    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+}
+
 /// Console helpers (cloudflared, clip, cmd) would otherwise flash a black window next to the app.
 fn hidden(command: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -450,7 +507,7 @@ fn hidden(command: &mut Command) -> &mut Command {
 }
 
 /// Puts the child in a job that Windows closes when this process ends, however it ends,
-/// so a public tunnel never outlives the app.
+/// so neither the public tunnel nor the VLC the app started outlives the app.
 #[cfg(windows)]
 fn close_with_this_process(child: &Child) {
     use std::os::windows::io::AsRawHandle;

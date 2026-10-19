@@ -105,7 +105,10 @@ pub fn run(options: Options) -> Result<(), String> {
             }
             Event::UserEvent(UiEvent::PickVideo) => pick_video(&app, &window),
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                // Hide first: closing VLC politely can take a moment.
+                window.set_visible(false);
                 app.stop_tunnel();
+                remote::close_vlc();
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}

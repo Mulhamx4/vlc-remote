@@ -348,9 +348,9 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       switch (r.result) {
         case "starting": return vlcNote("info", "جاري فتح VLC…", true);
         case "opening": return vlcNote("info", "جاري فتح الفيديو…", true);
-        case "reused": return vlcNote("info", r.filesIgnored
+        case "reused": return vlcNote("info", (r.filesIgnored
           ? "VLC كان مفتوح والبرنامج يستخدمه. افتح الفيديو من نافذته أو من زر اختيار فيديو."
-          : "VLC كان مفتوح والبرنامج يستخدمه.");
+          : "VLC كان مفتوح والبرنامج يستخدمه.") + " وبما إنه انفتح قبل البرنامج، يبقى مفتوح لما تسكّر البرنامج.");
         case "started": return vlcNote("ok", "انفتح VLC.");
         case "opened": return vlcNote("ok", "انفتح الفيديو في VLC.");
         case "wrong_password": return vlcNote("err", "فيه VLC مفتوح بكلمة سر ثانية. سكّره وأعد تشغيل البرنامج.", true);
