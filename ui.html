@@ -50,7 +50,7 @@
   }
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; min-height: 100%; }
+html, body { margin: 0; min-height: 100%; overflow-x: hidden; }
 body {
   background: transparent;
   color: var(--text);
@@ -63,10 +63,13 @@ body {
 [data-platform="macos"] body { font-family: -apple-system, system-ui, sans-serif; }
 [data-platform="linux"] body { font-family: Cantarell, "Noto Sans", "Noto Sans Arabic", system-ui, sans-serif; }
 
-main { padding: 20px; display: grid; gap: 12px; }
-#content { display: grid; gap: 12px; }
+/* minmax(0, 1fr): a grid column may shrink below its content's width, so a long link gets an
+   ellipsis instead of stretching the card past the window. */
+main { padding: 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+#content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-h1 { margin: 0; font: 600 20px/28px "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+h1 { margin: 0; display: flex; align-items: center; gap: 10px; font: 600 20px/28px "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+.logo { width: 24px; height: 24px; flex: none; fill: #ff8800; }
 .status { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; }
 .status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--text-2); }
 .status[data-state="ready"]::before { background: var(--ok); }
@@ -78,6 +81,7 @@ h1 { margin: 0; font: 600 20px/28px "Segoe UI Variable Display", "Segoe UI", sys
   border-radius: 8px;
   padding: 14px 16px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
 }
 .card h2 { margin: 0; font-size: 14px; font-weight: 600; }
@@ -166,7 +170,14 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
 <body>
 <main>
   <header>
-    <h1>ريموت VLC</h1>
+    <h1>
+      <!-- Same shapes as assets/icon.svg. -->
+      <svg class="logo" viewBox="0 0 256 256" aria-hidden="true">
+        <path d="M112 20h32l18.9 52H93.1z"/><path d="M85.8 92h84.4l14.5 40H71.3z"/>
+        <path d="M64 152h128l16 44H48z"/><rect x="24" y="204" width="208" height="32" rx="14"/>
+      </svg>
+      ريموت VLC
+    </h1>
     <span id="status" class="status" data-state="starting">جاري التشغيل…</span>
   </header>
 
@@ -355,7 +366,7 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       time.textContent = a.time;
       const who = document.createElement("span");
       who.className = "grow";
-      who.textContent = a.who || "أحد الشباب";
+      who.textContent = a.who;
       const what = document.createElement("span");
       what.textContent = LABELS[a.action] || a.action;
       li.append(time, who, what);

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#ff8800">
+  <!-- A traffic cone in one color: three slices of the cone (the gaps are its stripes) on a base.
+       assets/icon.ico is rendered from these same shapes; ui.html and index.html inline them. -->
+  <path d="M112 20h32l18.9 52H93.1z"/>
+  <path d="M85.8 92h84.4l14.5 40H71.3z"/>
+  <path d="M64 152h128l16 44H48z"/>
+  <rect x="24" y="204" width="208" height="32" rx="14"/>
+</svg>

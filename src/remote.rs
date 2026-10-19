@@ -271,7 +271,17 @@ impl Remote {
 
     fn run_action(&self, action: &str, request: &Request) -> Reply {
         let config = &self.config;
-        let status = if let Some(&(_, step)) = VOLUME_STEPS.iter().find(|(name, _)| *name == action) {
+        let volume_step = VOLUME_STEPS.iter().find(|(name, _)| *name == action).map(|&(_, step)| step);
+        let params = ACTIONS.iter().find(|(name, _)| *name == action).map(|&(_, params)| params);
+        if volume_step.is_none() && params.is_none() {
+            return json_response(404, json!({"ok": false, "error": "unknown_action"}));
+        }
+        // Everyone on the page sees who did what, so anonymous actions are refused.
+        let who = clean_name(header_value(request, "X-Name"));
+        if who.is_empty() {
+            return json_response(400, json!({"ok": false, "error": "name_required"}));
+        }
+        let status = if let Some(step) = volume_step {
             let current = vlc_status(config, &[]);
             if is_ok(&current) {
                 let volume = current["volume"].as_f64().unwrap_or(0.0) as i64;
@@ -280,13 +290,10 @@ impl Remote {
             } else {
                 current
             }
-        } else if let Some(&(_, params)) = ACTIONS.iter().find(|(name, _)| *name == action) {
-            vlc_status(config, params)
         } else {
-            return json_response(404, json!({"ok": false, "error": "unknown_action"}));
+            vlc_status(config, params.unwrap_or_default())
         };
         if is_ok(&status) {
-            let who = clean_name(header_value(request, "X-Name"));
             let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             (self.on_action)(&who, action);
             *self.last.lock().unwrap() = Some(json!({"who": who, "action": action, "at": at}));

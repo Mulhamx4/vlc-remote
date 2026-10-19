@@ -1,4 +1,6 @@
 /target
 /vlc-remote.exe
+# WebView2 browser profile that older builds created next to the exe.
+*.WebView2/
 config.json
 __pycache__/

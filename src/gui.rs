@@ -62,13 +62,15 @@ pub fn run(options: Options) -> Result<(), String> {
     let settings = remote::config_path();
     let config = remote::load_config(&settings)?;
     let event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
-    let window = WindowBuilder::new()
-        .with_title("VLC Remote")
-        .with_inner_size(LogicalSize::new(460.0, 700.0))
-        .with_min_inner_size(LogicalSize::new(380.0, 520.0))
-        .with_transparent(true)
-        .build(&event_loop)
-        .map_err(|error| format!("Could not open the window: {error}"))?;
+    let window = with_icon(
+        WindowBuilder::new()
+            .with_title("VLC Remote")
+            .with_inner_size(LogicalSize::new(460.0, 700.0))
+            .with_min_inner_size(LogicalSize::new(380.0, 520.0))
+            .with_transparent(true),
+    )
+    .build(&event_loop)
+    .map_err(|error| format!("Could not open the window: {error}"))?;
     // Mica on Windows 11; elsewhere (and on Windows 10) the page paints its own background.
     let mica = window_vibrancy::apply_mica(&window, None).is_ok();
 
@@ -81,8 +83,11 @@ pub fn run(options: Options) -> Result<(), String> {
         tunnel: Mutex::new(None),
         proxy: event_loop.create_proxy(),
     });
+    // WebView2 keeps a browser profile (cache, storage). Keep it with the settings rather than
+    // in a folder next to the exe, which may be read-only or end up in a git checkout.
+    let mut web_context = wry::WebContext::new(app.settings.parent().map(|dir| dir.join("WebView2")));
     let page_app = Arc::clone(&app);
-    let webview = WebViewBuilder::new()
+    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_transparent(true)
         .with_html(UI)
         .with_ipc_handler(move |request| on_message(&page_app, request.body(), mica))
@@ -92,6 +97,7 @@ pub fn run(options: Options) -> Result<(), String> {
         })?;
 
     event_loop.run(move |event, _, control_flow| {
+        let _ = &web_context; // owned by the loop so it lives as long as the web view
         *control_flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(UiEvent::Script(script)) => {
@@ -105,6 +111,22 @@ pub fn run(options: Options) -> Result<(), String> {
             _ => {}
         }
     })
+}
+
+/// The cone icon for the title bar and the taskbar, read from the exe's resources
+/// (build.rs embeds assets/icon.ico as icon 1).
+#[cfg(windows)]
+fn with_icon(builder: WindowBuilder) -> WindowBuilder {
+    use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+    use tao::window::Icon;
+    builder
+        .with_window_icon(Icon::from_resource(1, None).ok())
+        .with_taskbar_icon(Icon::from_resource(1, None).ok())
+}
+
+#[cfg(not(windows))]
+fn with_icon(builder: WindowBuilder) -> WindowBuilder {
+    builder
 }
 
 /// A message box for errors that happen before the window can show them.

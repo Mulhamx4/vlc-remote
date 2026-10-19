@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>تحكم VLC</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256' fill='%23ff8800'%3E%3Cpath d='M112 20h32l18.9 52H93.1z'/%3E%3Cpath d='M85.8 92h84.4l14.5 40H71.3z'/%3E%3Cpath d='M64 152h128l16 44H48z'/%3E%3Crect x='24' y='204' width='208' height='32' rx='14'/%3E%3C/svg%3E">
 <style>
 :root {
   --bg: #0e1014;
@@ -105,6 +106,12 @@ input {
 .row button { padding: 10px 18px; }
 .last { margin: 10px 0 0; min-height: 1.5em; color: var(--muted); font-size: 14px; }
 .banner { margin: 0; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--err); color: var(--err); background: var(--panel); }
+h1 { display: flex; align-items: center; gap: 10px; }
+.logo { width: 26px; height: 26px; flex: none; fill: #ff8800; }
+button:disabled { opacity: .4; cursor: not-allowed; }
+button:disabled:active { transform: none; }
+.need input { border-color: var(--accent); }
+.hint { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 [hidden] { display: none !important; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
@@ -112,7 +119,14 @@ input {
 <body>
 <main>
   <header>
-    <h1>تحكم VLC</h1>
+    <h1>
+      <!-- Same shapes as assets/icon.svg. -->
+      <svg class="logo" viewBox="0 0 256 256" aria-hidden="true">
+        <path d="M112 20h32l18.9 52H93.1z"/><path d="M85.8 92h84.4l14.5 40H71.3z"/>
+        <path d="M64 152h128l16 44H48z"/><rect x="24" y="204" width="208" height="32" rx="14"/>
+      </svg>
+      تحكم VLC
+    </h1>
     <span id="pill" class="pill" data-state="down">...</span>
   </header>
 
@@ -126,10 +140,17 @@ input {
     </div>
   </form>
 
+  <section id="name-card" class="card">
+    <label for="name">اسمك</label>
+    <input id="name" maxlength="20" placeholder="اكتب اسمك" autocomplete="off" required>
+    <p class="hint">لازم تكتب اسمك قبل ما تتحكم. يظهر لصاحب الجهاز وللشباب.</p>
+  </section>
+
   <section class="card">
     <div id="title" class="title">—</div>
     <div class="bar"><div id="fill"></div></div>
     <div class="times"><span id="cur">00:00</span><span id="len">00:00</span></div>
+    <p id="last" class="last"></p>
   </section>
 
   <section class="controls two">
@@ -156,11 +177,6 @@ input {
     <button data-action="vol_up" class="n" aria-label="رفع الصوت">+</button>
   </section>
 
-  <section class="card">
-    <label for="name">اسمك</label>
-    <input id="name" maxlength="20" placeholder="يظهر لصاحب الجهاز" autocomplete="off">
-    <p id="last" class="last"></p>
-  </section>
 </main>
 
 <script>
@@ -183,6 +199,7 @@ input {
     vlc_down: "VLC مو شغال عند صاحب الجهاز.",
     vlc_auth: "كلمة سر VLC في إعدادات السيرفر غلط.",
     network: "ما قدرت أوصل للسيرفر.",
+    name_required: "اكتب اسمك أول عشان تقدر تتحكم.",
   };
 
   // The key travels in the URL fragment (#key), which browsers never send to the server.
@@ -191,9 +208,21 @@ input {
     try { key = decodeURIComponent(location.hash.slice(1)); } catch { /* keep the stored key */ }
   }
 
+  // A name is required (the server refuses actions without one), so the controls stay
+  // disabled until it is filled in.
   const nameInput = $("#name");
+  const actionButtons = document.querySelectorAll("[data-action]");
+  function lockWithoutName() {
+    const named = nameInput.value.trim().length > 0;
+    actionButtons.forEach((button) => { button.disabled = !named; });
+    $("#name-card").classList.toggle("need", !named);
+  }
   nameInput.value = store.get("vlc-name");
-  nameInput.addEventListener("input", () => store.set("vlc-name", nameInput.value.trim()));
+  nameInput.addEventListener("input", () => {
+    store.set("vlc-name", nameInput.value.trim());
+    lockWithoutName();
+  });
+  lockWithoutName();
 
   async function call(path, method = "GET") {
     try {
@@ -220,6 +249,12 @@ input {
     const banner = $("#banner");
     const pill = $("#pill");
     $("#keybox").hidden = status.error !== "unauthorized";
+    if (status.error === "name_required") {
+      banner.textContent = ERRORS.name_required;
+      banner.hidden = false;
+      nameInput.focus();
+      return;
+    }
     if (!status.ok) {
       banner.textContent = ERRORS[status.error] || "صار خطأ غير متوقع.";
       banner.hidden = false;
@@ -239,7 +274,7 @@ input {
     $("#b-play").classList.toggle("on", status.state === "playing");
     $("#b-pause").classList.toggle("on", status.state === "paused");
     const last = status.last;
-    $("#last").textContent = last ? `آخر إجراء: ${last.who || "أحد الشباب"} — ${LABELS[last.action] || last.action}` : "";
+    $("#last").textContent = last ? `آخر إجراء: ${last.who} — ${LABELS[last.action] || last.action}` : "";
   }
 
   async function poll() {
@@ -250,9 +285,10 @@ input {
     if (!document.hidden) render(await call("/api/status"));
   }
 
-  document.querySelectorAll("[data-action]").forEach((button) => {
+  actionButtons.forEach((button) => {
     button.addEventListener("click", async () => {
       if (!key) return poll();
+      if (!nameInput.value.trim()) return render({ ok: false, error: "name_required" });
       render(await call("/api/" + button.dataset.action, "POST"));
     });
   });
