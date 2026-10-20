@@ -78,6 +78,11 @@ pub struct Config {
     /// Whether friends may skip to the next / previous item (playlists). Off unless the host
     /// turns it on.
     pub allow_tracks: bool,
+    /// Whether friends must type a name before using the controls. Off unless the host turns it on.
+    pub require_name: bool,
+    /// In "any player" mode, the app to control (its media session id, such as "Brave"), so
+    /// another app that starts playing (a WhatsApp voice note) does not take over. None = automatic.
+    pub media_app: Option<String>,
     pub vlc_url: String,
     pub vlc_password: String,
     pub vlc_path: String,
@@ -95,6 +100,8 @@ impl Default for Config {
             window_height: 700.0,
             language: "auto".into(),
             allow_tracks: false,
+            require_name: false,
+            media_app: None,
             vlc_url: "http://127.0.0.1:8090".into(),
             vlc_password: String::new(),
             vlc_path: default_vlc_path().into(),
@@ -310,6 +317,10 @@ pub struct Remote {
     config: Config,
     player: Mutex<Player>,
     allow_tracks: AtomicBool,
+    require_name: AtomicBool,
+    media_app: Mutex<Option<String>>,
+    /// Set when the host closes the app: for its last couple of seconds the page is told so.
+    closing: AtomicBool,
     last: Mutex<Option<Value>>,
     on_action: Box<dyn Fn(&str, &str) + Send + Sync>,
 }
@@ -317,9 +328,37 @@ pub struct Remote {
 impl Remote {
     /// `on_action(who, action)` runs after each action the page triggers successfully.
     pub fn new(config: Config, on_action: impl Fn(&str, &str) + Send + Sync + 'static) -> Self {
-        let player = Mutex::new(config.player);
-        let allow_tracks = AtomicBool::new(config.allow_tracks);
-        Self { config, player, allow_tracks, last: Mutex::new(None), on_action: Box::new(on_action) }
+        Self {
+            player: Mutex::new(config.player),
+            allow_tracks: AtomicBool::new(config.allow_tracks),
+            require_name: AtomicBool::new(config.require_name),
+            media_app: Mutex::new(config.media_app.clone()),
+            closing: AtomicBool::new(false),
+            config,
+            last: Mutex::new(None),
+            on_action: Box::new(on_action),
+        }
+    }
+
+    pub fn require_name(&self) -> bool {
+        self.require_name.load(Ordering::SeqCst)
+    }
+
+    pub fn set_require_name(&self, required: bool) {
+        self.require_name.store(required, Ordering::SeqCst);
+    }
+
+    pub fn media_app(&self) -> Option<String> {
+        self.media_app.lock().unwrap().clone()
+    }
+
+    pub fn set_media_app(&self, app: Option<String>) {
+        *self.media_app.lock().unwrap() = app;
+    }
+
+    /// From now on the page is told that the host closed the app.
+    pub fn set_closing(&self) {
+        self.closing.store(true, Ordering::SeqCst);
     }
 
     pub fn player(&self) -> Player {
@@ -342,14 +381,16 @@ impl Remote {
     pub fn status(&self) -> Value {
         match self.player() {
             Player::Vlc => vlc_status(&self.config, &[]),
-            Player::System => media::status(),
+            Player::System => media::status(self.media_app().as_deref()),
         }
     }
 
-    /// Adds what every reply to the page carries: the player in use and the last action.
+    /// Adds what every reply to the page carries: the player in use, the host's choices and
+    /// the last action.
     fn annotated(&self, mut status: Value) -> Value {
         status["player"] = json!(self.player());
         status["tracks"] = json!(self.allow_tracks());
+        status["nameRequired"] = json!(self.require_name());
         status["last"] = self.last.lock().unwrap().clone().unwrap_or(Value::Null);
         status
     }
@@ -361,16 +402,16 @@ impl Remote {
         if volume_step.is_none() && params.is_none() {
             return json_response(404, json!({"ok": false, "error": "unknown_action"}));
         }
-        // Everyone on the page sees who did what, so anonymous actions are refused.
+        // The host can require a name, so everyone sees who did what.
         let who = clean_name(header_value(request, "X-Name"));
-        if who.is_empty() {
+        if who.is_empty() && self.require_name() {
             return json_response(400, json!({"ok": false, "error": "name_required"}));
         }
         if TRACK_ACTIONS.contains(&action) && !self.allow_tracks() {
             return json_response(403, json!({"ok": false, "error": "tracks_disabled"}));
         }
         let status = if self.player() == Player::System {
-            media::act(action)
+            media::act(action, self.media_app().as_deref())
         } else if let Some(step) = volume_step {
             let current = vlc_status(config, &[]);
             if is_ok(&current) {
@@ -400,8 +441,13 @@ impl Remote {
         let route = request.url().split('?').next().unwrap_or_default().to_string();
         let authorized = keys_match(header_value(&request, "X-Key"), &self.config.access_key);
         let unauthorized = || json_response(401, json!({"ok": false, "error": "unauthorized"}));
+        let closing = self.closing.load(Ordering::SeqCst);
         let response = match (request.method(), route.as_str()) {
             (Method::Get, "/" | "/index.html") => page(),
+            // The host is closing the app: say so instead of controlling anything.
+            (_, api) if closing && api.starts_with("/api/") => {
+                json_response(503, json!({"ok": false, "error": "host_closed"}))
+            }
             // Artwork for the lock screen / notification media controls on the friends' devices.
             (Method::Get, "/icon.png") => Response::from_data(ICON_PNG)
                 .with_header(header("Content-Type", "image/png"))

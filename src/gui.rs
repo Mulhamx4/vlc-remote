@@ -18,6 +18,7 @@ use tao::window::{Window, WindowBuilder};
 use wry::{WebContext, WebView, WebViewBuilder};
 
 use crate::Options;
+use crate::media;
 use crate::remote::{self, BindError, Config, Player, Remote, VlcLaunch};
 
 const UI: &str = include_str!("../ui.html");
@@ -41,6 +42,8 @@ enum UiEvent {
     ShowSettings,
     /// The Mica switch in Settings: apply or clear it on both windows right away.
     SetMica(bool),
+    /// The host closed the window and the friends' page has had time to hear about it.
+    Exit,
 }
 
 struct App {
@@ -200,7 +203,7 @@ pub fn run(options: Options) -> Result<(), String> {
             Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
                 if settings_window.as_ref().is_some_and(|(open, _)| open.id() == window_id) {
                     settings_window = None;
-                } else {
+                } else if window.is_visible() {
                     settings_window = None;
                     // Remember the size for next time (the window always opens centered).
                     let size = window.inner_size().to_logical::<f64>(window.scale_factor());
@@ -208,12 +211,29 @@ pub fn run(options: Options) -> Result<(), String> {
                         config.window_width = size.width.round();
                         config.window_height = size.height.round();
                     });
-                    // Hide first: closing VLC politely can take a moment.
                     window.set_visible(false);
-                    app.stop_tunnel();
-                    remote::close_vlc();
-                    *control_flow = ControlFlow::Exit;
+                    // Tell the friends' page before the link goes away: it polls every 2 s, so
+                    // keep answering "the host closed the app" for a bit longer than that.
+                    let service = app.remote.lock().unwrap().clone();
+                    match service {
+                        Some(service) => {
+                            service.set_closing();
+                            let proxy = app.proxy.clone();
+                            thread::spawn(move || {
+                                thread::sleep(Duration::from_millis(2600));
+                                let _ = proxy.send_event(UiEvent::Exit);
+                            });
+                        }
+                        None => {
+                            let _ = app.proxy.send_event(UiEvent::Exit);
+                        }
+                    }
                 }
+            }
+            Event::UserEvent(UiEvent::Exit) => {
+                app.stop_tunnel();
+                remote::close_vlc();
+                *control_flow = ControlFlow::Exit;
             }
             _ => {}
         }
@@ -405,6 +425,7 @@ fn on_message(app: &Arc<App>, body: &str) {
                     "platform": std::env::consts::OS,
                     "mica": app.mica_on.load(Ordering::SeqCst),
                     "player": config.player,
+                    "mediaApp": config.media_app,
                     "language": config.language,
                     "vlcInstalled": remote::vlc_installed(&config),
                 }),
@@ -420,6 +441,7 @@ fn on_message(app: &Arc<App>, body: &str) {
                     "platform": std::env::consts::OS,
                     "language": config.language,
                     "allowTracks": config.allow_tracks,
+                    "requireName": config.require_name,
                     "mica": app.mica_on.load(Ordering::SeqCst),
                     "micaAuto": config.mica.is_none(),
                     "windhawk": app.windhawk,
@@ -444,6 +466,14 @@ fn on_message(app: &Arc<App>, body: &str) {
             if player == Player::Vlc && !app.options.no_vlc && app.started.load(Ordering::SeqCst) {
                 let app = Arc::clone(app);
                 thread::spawn(move || launch_vlc(&app, &[]));
+            }
+        }
+        "setMediaApp" => {
+            // "" = automatic; otherwise the media session id of the app to stick to.
+            let pinned = (!value.is_empty()).then(|| value.to_string());
+            app.update_config(|config| config.media_app = pinned.clone());
+            if let Some(service) = app.remote.lock().unwrap().as_ref() {
+                service.set_media_app(pinned);
             }
         }
         "installTunnel" => install_tunnel(app),
@@ -491,6 +521,15 @@ fn apply_setting(app: &Arc<App>, key: &str, value: &Value) {
             app.update_config(|config| config.allow_tracks = allow);
             if let Some(service) = app.remote.lock().unwrap().as_ref() {
                 service.set_allow_tracks(allow);
+            }
+        }
+        "requireName" => {
+            let Some(required) = value.as_bool() else {
+                return;
+            };
+            app.update_config(|config| config.require_name = required);
+            if let Some(service) = app.remote.lock().unwrap().as_ref() {
+                service.set_require_name(required);
             }
         }
         "mica" => {
@@ -546,6 +585,11 @@ fn start(app: &Arc<App>) {
             let mut status = service.status();
             status["player"] = json!(service.player());
             app.call("vlc", status);
+            // The apps that could be controlled, for the window's "control" list (never sent
+            // to the friends' page).
+            if service.player() == Player::System {
+                app.call("sessions", media::sessions());
+            }
             thread::sleep(Duration::from_millis(1500));
         }
     });

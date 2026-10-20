@@ -186,7 +186,7 @@ input[type="text"], input:not([type]) {
   <section id="name-card" class="card">
     <label for="name" data-i18n="name_label"></label>
     <input id="name" maxlength="20" autocomplete="off" required>
-    <p class="hint" data-i18n="name_hint"></p>
+    <p class="hint" id="name-hint"></p>
   </section>
 
   <section class="card">
@@ -257,6 +257,10 @@ input[type="text"], input:not([type]) {
       key_label: "مفتاح الدخول", enter: "دخول",
       name_label: "اسمك", name_placeholder: "اكتب اسمك",
       name_hint: "لازم تكتب اسمك قبل ما تتحكم. يظهر لصاحب الجهاز وللشباب.",
+      name_hint_optional: "اختياري: يظهر لصاحب الجهاز وللشباب مع كل ضغطة.", someone: "أحد الشباب",
+      err_host_closed: "صاحب الجهاز قفل البرنامج، فالتحكم وقف والرابط ما عاد يشتغل.",
+      err_lost: "انقطع الاتصال بصاحب الجهاز. يمكن قفل البرنامج أو انقطع النت عنده.",
+      err_media_pinned_missing: "البرنامج اللي اختاره صاحب الجهاز ما يشغّل شي الحين.",
       play: "تشغيل", pause: "إيقاف", next: "التالي", prev: "السابق", seconds: "ثانية", volume: "الصوت",
       state_playing: "يشتغل", state_paused: "متوقف مؤقتاً", state_stopped: "متوقف", offline: "غير متصل",
       nothing_playing: "ما فيه شي يشتغل",
@@ -287,6 +291,10 @@ input[type="text"], input:not([type]) {
       key_label: "Access key", enter: "Enter",
       name_label: "Your name", name_placeholder: "Type your name",
       name_hint: "Type your name before using the controls. The host and your friends see it.",
+      name_hint_optional: "Optional: the host and your friends see it with each press.", someone: "Someone",
+      err_host_closed: "The host closed the app, so the controls stopped and this link no longer works.",
+      err_lost: "Lost the connection to the host. They may have closed the app or lost their internet.",
+      err_media_pinned_missing: "The app the host picked isn't playing anything right now.",
       play: "Play", pause: "Pause", next: "Next", prev: "Previous", seconds: "sec", volume: "Volume",
       state_playing: "Playing", state_paused: "Paused", state_stopped: "Stopped", offline: "Offline",
       nothing_playing: "Nothing playing",
@@ -337,7 +345,10 @@ input[type="text"], input:not([type]) {
   const actionButtons = document.querySelectorAll("[data-action]");
   let can = { seek: true, volume: true, next: true, prev: true };
   let tracks = false;
+  let nameRequired = false;
   let lastStatus = null;
+  let hostClosed = false;
+  let everConnected = false;
   function supported(action) {
     if (action.startsWith("vol_")) return can.volume;
     if (/^(back|fwd)/.test(action)) return can.seek;
@@ -346,9 +357,10 @@ input[type="text"], input:not([type]) {
     return true;
   }
   function updateButtons() {
-    const named = nameInput.value.trim().length > 0;
-    actionButtons.forEach((button) => { button.disabled = !named || !supported(button.dataset.action); });
+    const named = !nameRequired || nameInput.value.trim().length > 0;
+    actionButtons.forEach((button) => { button.disabled = hostClosed || !named || !supported(button.dataset.action); });
     $("#name-card").classList.toggle("need", !named);
+    $("#name-hint").textContent = t(nameRequired ? "name_hint" : "name_hint_optional");
     $("#tracks-row").hidden = !tracks;
   }
   nameInput.value = store.get("vlc-name");
@@ -388,14 +400,23 @@ input[type="text"], input:not([type]) {
       if (status.error === "name_required") nameInput.focus();
       return;
     }
+    if (status.error === "host_closed") {
+      // The host closed the app: say so, stop the lock-screen controls and stop asking.
+      hostClosed = true;
+      clearInterval(pollTimer);
+      deactivateMedia();
+      updateButtons();
+    }
     if (!status.ok) {
-      banner.textContent = STRINGS.en[`err_${status.error}`] ? t(`err_${status.error}`) : t("err_unknown");
+      const error = status.error === "network" && everConnected && !hostClosed ? "lost" : hostClosed ? "host_closed" : status.error;
+      banner.textContent = STRINGS.en[`err_${error}`] ? t(`err_${error}`) : t("err_unknown");
       banner.hidden = false;
       pill.textContent = t("offline");
       pill.dataset.state = "down";
       return;
     }
     lastStatus = status;
+    everConnected = true;
     store.set("vlc-key", key);
     banner.hidden = true;
     pill.textContent = t(`state_${status.state}`);
@@ -409,7 +430,7 @@ input[type="text"], input:not([type]) {
     $("#b-play").classList.toggle("on", status.state === "playing");
     $("#b-pause").classList.toggle("on", status.state === "paused");
     const last = status.last;
-    $("#last").textContent = last ? t("last", { who: last.who, action: t(`act_${last.action}`) }) : "";
+    $("#last").textContent = last ? t("last", { who: last.who || t("someone"), action: t(`act_${last.action}`) }) : "";
     can = {
       seek: status.can?.seek !== false,
       volume: status.can?.volume !== false,
@@ -417,13 +438,15 @@ input[type="text"], input:not([type]) {
       prev: status.can?.prev !== false,
     };
     tracks = Boolean(status.tracks);
+    nameRequired = Boolean(status.nameRequired);
     updateButtons();
     syncMedia(status);
   }
 
   async function act(action) {
     if (!key) return poll();
-    if (!nameInput.value.trim()) return render({ ok: false, error: "name_required" });
+    if (hostClosed) return;
+    if (nameRequired && !nameInput.value.trim()) return render({ ok: false, error: "name_required" });
     render(await call("/api/" + action, "POST"));
   }
 
@@ -538,6 +561,7 @@ input[type="text"], input:not([type]) {
     document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
     nameInput.placeholder = t("name_placeholder");
     $("#lang").textContent = t("other_language");
+    updateButtons();
     mediaNote();
     if (lastStatus) render(lastStatus);
   }
@@ -569,7 +593,7 @@ input[type="text"], input:not([type]) {
     event.preventDefault();
     if (action === "toggle") action = lastStatus?.state === "playing" ? "pause" : "play";
     const button = document.querySelector(`[data-action="${action}"]`);
-    if (!nameInput.value.trim()) return render({ ok: false, error: "name_required" });
+    if (nameRequired && !nameInput.value.trim()) return render({ ok: false, error: "name_required" });
     if (button && !button.disabled) button.click();
   });
 
@@ -578,6 +602,7 @@ input[type="text"], input:not([type]) {
       $("#keybox").hidden = false;
       return;
     }
+    if (hostClosed) return;
     if (!document.hidden || media.active) render(await call("/api/status"));
   }
 
@@ -591,7 +616,7 @@ input[type="text"], input:not([type]) {
   updateButtons();
   document.addEventListener("visibilitychange", poll);
   // Keep polling in the background while the lock-screen controls are on, so they stay current.
-  setInterval(poll, 2000);
+  const pollTimer = setInterval(poll, 2000);
   poll();
 })();
 </script>

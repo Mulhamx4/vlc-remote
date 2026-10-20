@@ -127,6 +127,18 @@ input[type="text"], input[type="password"] {
   -webkit-user-select: text;
 }
 input[type="text"]:focus, input[type="password"]:focus { outline: none; border-bottom: 2px solid var(--accent); }
+select {
+  font: inherit;
+  color: var(--text);
+  background: var(--control);
+  border: 1px solid var(--control-border);
+  border-bottom-color: var(--control-bottom);
+  border-radius: 4px;
+  min-height: 32px;
+  padding: 4px 8px;
+  min-width: 0;
+}
+select option { color: var(--text); background: var(--solid); }
 
 /* Fluent toggle switch. inset-inline-start moves the knob the right way in both directions. */
 .switch {
@@ -251,6 +263,10 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       <button type="button" role="radio" data-player="vlc">VLC</button>
     </div>
     <p id="system-hint" class="muted" hidden data-i18n="system_hint"></p>
+    <div class="row" id="app-row" hidden>
+      <label for="media-app" class="muted" data-i18n="control_label"></label>
+      <select id="media-app" class="grow"></select>
+    </div>
     <div id="title" class="title" dir="auto">—</div>
     <div class="progress"><div id="fill"></div></div>
     <div class="times muted"><span id="cur">00:00</span><span id="len">00:00</span></div>
@@ -268,6 +284,7 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
     <button class="subtle" id="open-page" data-i18n="open_page"></button>
     <button class="subtle" id="open-settings" data-i18n="open_settings"></button>
   </footer>
+  <p class="muted" data-i18n="close_note"></p>
 </main>
 
 <main id="settings-view" hidden>
@@ -286,6 +303,10 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
   </section>
 
   <section class="card">
+    <label class="setting">
+      <span class="grow"><b data-i18n="name_required_title"></b><span class="muted" data-i18n="name_required_desc"></span></span>
+      <input type="checkbox" class="switch" id="require-name">
+    </label>
     <label class="setting">
       <span class="grow"><b data-i18n="tracks_title"></b><span class="muted" data-i18n="tracks_desc"></span></span>
       <input type="checkbox" class="switch" id="allow-tracks">
@@ -336,11 +357,15 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       tunnel_closed: "انقطع النفق والرابط ما عاد يشتغل. أعد تشغيل البرنامج عشان رابط جديد.",
       copied_ok: "تم نسخ الرابط.", copied_fail: "ما قدرت أنسخ الرابط. حدده وانسخه بنفسك.",
       player_system: "أي مشغل",
-      system_hint: "يتحكم بالمشغل اللي يطلع في ويندوز لما تضغط أزرار الصوت: يوتيوب في المتصفح، سبوتيفاي، نتفلكس وغيرها. الصوت ما ينضبط من هنا.",
+      system_hint: "يتحكم بالمشغل اللي يطلع في ويندوز لما تضغط أزرار الصوت: يوتيوب في المتصفح، سبوتيفاي، نتفلكس وغيرها. الصوت يتغير من صوت البرنامج نفسه في ويندوز.",
+      control_label: "يتحكم في:", control_auto: "تلقائي (اللي شغّال)", control_missing: "(مو شغال الحين)",
+      someone: "أحد الشباب",
+      close_note: "لما تسكّر البرنامج يتوقف كل شي: رابط الشباب والتحكم وVLC اللي فتحه، وما يشتغل في الخلفية. الصفحة تعلم الشباب إنك سكّرته.",
+      name_required_title: "الاسم إلزامي", name_required_desc: "يخلي الشباب يكتبون أسماءهم قبل ما يتحكمون.",
       pick: "اختيار فيديو…", nothing_playing: "ما فيه شي يشتغل",
       state_playing: "يشتغل", state_paused: "متوقف مؤقتاً", state_stopped: "متوقف",
       err_vlc_down: "VLC مو شغال", err_vlc_auth: "كلمة سر VLC ما تطابق الإعدادات",
-      err_media_none: "ما فيه شي يشتغل في ويندوز", err_media_unsupported: "مو مدعوم على هالنظام", err_offline: "غير متصل",
+      err_media_none: "ما فيه شي يشتغل في ويندوز", err_media_pinned_missing: "البرنامج المختار ما يشغّل شي الحين", err_media_unsupported: "مو مدعوم على هالنظام", err_offline: "غير متصل",
       launch_starting: "جاري فتح VLC…", launch_opening: "جاري فتح الفيديو…",
       launch_reused: "VLC كان مفتوح والبرنامج يستخدمه. وبما إنه انفتح قبل البرنامج، يبقى مفتوح لما تسكّر البرنامج.",
       launch_reused_files: "افتح الفيديو من نافذة VLC أو من زر اختيار فيديو.",
@@ -387,11 +412,15 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       tunnel_closed: "The tunnel closed and the link stopped working. Restart the app for a new one.",
       copied_ok: "Link copied.", copied_fail: "Couldn't copy the link. Select it and copy it yourself.",
       player_system: "Any player",
-      system_hint: "Controls the player Windows shows when you press the volume keys: YouTube in a browser, Spotify, Netflix and more. Volume can't be changed in this mode.",
+      system_hint: "Controls the player Windows shows when you press the volume keys: YouTube in a browser, Spotify, Netflix and more. Volume changes that app's own volume in Windows.",
+      control_label: "Control:", control_auto: "Automatic (whatever is playing)", control_missing: "(not playing now)",
+      someone: "Someone",
+      close_note: "Closing the app stops everything: the friends link, the controls and the VLC it opened. Nothing keeps running in the background, and the page tells your friends you closed it.",
+      name_required_title: "Name required", name_required_desc: "Friends must type their name before using the controls.",
       pick: "Choose a video…", nothing_playing: "Nothing playing",
       state_playing: "Playing", state_paused: "Paused", state_stopped: "Stopped",
       err_vlc_down: "VLC isn't running", err_vlc_auth: "VLC's password doesn't match the settings",
-      err_media_none: "Nothing is playing in Windows", err_media_unsupported: "Not supported on this system", err_offline: "Offline",
+      err_media_none: "Nothing is playing in Windows", err_media_pinned_missing: "The chosen app isn't playing anything", err_media_unsupported: "Not supported on this system", err_offline: "Offline",
       launch_starting: "Opening VLC…", launch_opening: "Opening the video…",
       launch_reused: "VLC was already open, so the app uses it. Since the app didn't open it, it stays open when you close the app.",
       launch_reused_files: "Open the video from VLC's window or with Choose a video.",
@@ -485,6 +514,8 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
   let lastStatus = null;
   let lastLaunch = null;
   let lastFatal = null;
+  let mediaApp = "";
+  let lastSessions = [];
   let vlcNoteTimer;
   const logEntries = [];
 
@@ -503,6 +534,7 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
     $("#player-name").textContent = next === "vlc" ? "VLC" : t("player_system");
     $("#pick-row").hidden = next !== "vlc";
     $("#system-hint").hidden = next !== "system";
+    $("#app-row").hidden = next !== "system";
     if (next !== "vlc") $("#vlc-note").hidden = true;
   }
 
@@ -514,7 +546,7 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       time.textContent = entry.time;
       const who = document.createElement("span");
       who.className = "grow";
-      who.textContent = entry.who;
+      who.textContent = entry.who || t("someone");
       const what = document.createElement("span");
       what.textContent = t(`act_${entry.action}`);
       li.append(time, who, what);
@@ -531,6 +563,7 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
     if (lastFatal) app.fatal(lastFatal);
     if (lastTunnel) app.tunnel(lastTunnel);
     if (lastStatus) app.vlc(lastStatus);
+    app.sessions(lastSessions);
     if (lastLaunch && !$("#vlc-note").hidden) app.vlcLaunch(lastLaunch);
     renderLog();
   }
@@ -554,6 +587,7 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       document.documentElement.dataset.platform = s.platform;
       document.documentElement.classList.toggle("mica", Boolean(s.mica));
       vlcInstalled = s.vlcInstalled !== false;
+      mediaApp = s.mediaApp || "";
       player = s.player || "system";
       applyLanguage(s.language);
     },
@@ -594,6 +628,26 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
     },
     copied(ok) {
       note($("#tunnel-note"), ok ? "ok" : "err", t(ok ? "copied_ok" : "copied_fail"));
+    },
+    // The apps Windows has media sessions for, to pin one ("" = automatic).
+    sessions(list) {
+      lastSessions = list;
+      const select = $("#media-app");
+      if (document.activeElement === select) return; // don't rebuild while the host is choosing
+      const options = [["", t("control_auto")]];
+      for (const session of list) {
+        options.push([session.id, `${session.playing ? "▶ " : ""}${session.name}${session.title ? " — " + session.title : ""}`]);
+      }
+      if (mediaApp && !list.some((session) => session.id === mediaApp)) {
+        options.push([mediaApp, `${mediaApp} ${t("control_missing")}`]);
+      }
+      select.replaceChildren(...options.map(([value, label]) => {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = label;
+        return option;
+      }));
+      select.value = mediaApp;
     },
     player(next) {
       showPlayer(next);
@@ -648,6 +702,7 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
     initSettings(s) {
       document.documentElement.dataset.platform = s.platform;
       $("#allow-tracks").checked = Boolean(s.allowTracks);
+      $("#require-name").checked = Boolean(s.requireName);
       $("#mica").checked = Boolean(s.mica);
       document.documentElement.classList.toggle("mica", Boolean(s.mica));
       // Explain the automatic "off" until the host makes a choice of their own.
@@ -689,6 +744,7 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       });
     });
     $("#allow-tracks").addEventListener("change", (event) => setSetting("allowTracks", event.target.checked));
+    $("#require-name").addEventListener("change", (event) => setSetting("requireName", event.target.checked));
     $("#mica").addEventListener("change", (event) => setSetting("mica", event.target.checked));
     $("#vlc-password").addEventListener("change", (event) => {
       if (event.target.value.trim()) setSetting("vlcPassword", event.target.value.trim());
@@ -709,6 +765,10 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
         showPlayer(button.dataset.player);
         send("setPlayer", button.dataset.player);
       });
+    });
+    $("#media-app").addEventListener("change", (event) => {
+      mediaApp = event.target.value;
+      send("setMediaApp", mediaApp);
     });
     $("#copy").addEventListener("click", () => send("copy"));
     $("#pick").addEventListener("click", () => send("pickVideo"));
