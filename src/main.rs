@@ -109,13 +109,35 @@ fn console_tunnel(config: &remote::Config) -> Option<std::process::Child> {
     remote::start_tunnel(
         config.port,
         &config.access_key,
-        |link| {
-            println!("\nFriends link:  {link}\n");
-            if remote::copy_to_clipboard(&link) {
-                println!("(The link was copied to the clipboard.)");
+        |event| match event {
+            remote::TunnelEvent::Checking => {
+                println!("\nCloudflare is getting the public link ready (usually under a minute)...")
+            }
+            remote::TunnelEvent::Ready { link, verified } => {
+                println!("\nFriends link:  {link}\n");
+                if !verified {
+                    println!("(Could not confirm that it opens yet. If it shows an error, try again in a minute.)");
+                }
+                if remote::copy_to_clipboard(&link) {
+                    println!("(The link was copied to the clipboard.)");
+                }
             }
         },
-        || println!("The tunnel stopped, so the public link no longer works. Restart to get a new one."),
+        |end| match end {
+            remote::TunnelEnd::Closed => {
+                println!("The tunnel stopped, so the public link no longer works. Restart to get a new one.")
+            }
+            remote::TunnelEnd::RateLimited(seconds) => {
+                let wait = match seconds {
+                    Some(seconds) => format!("{} min", seconds.div_ceil(60)),
+                    None => "a while".into(),
+                };
+                println!(
+                    "No public link: Cloudflare is limiting new links from this address for now. Wait {wait}, then restart."
+                )
+            }
+            remote::TunnelEnd::Failed(detail) => println!("No public link; cloudflared said: {detail}"),
+        },
     )
 }
 

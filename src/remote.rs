@@ -850,17 +850,44 @@ fn signed_by_cloudflare(file: &Path) -> bool {
     .is_ok_and(|status| status.success())
 }
 
-/// Runs a Cloudflare quick tunnel to the page. `on_link` gets the full friends link once the
-/// tunnel is up and `on_closed` runs if cloudflared stops. None means cloudflared is missing.
+/// What the tunnel tells the window or the console.
+pub enum TunnelEvent {
+    /// cloudflared has a link, but Cloudflare may not route it yet; it is being checked.
+    Checking,
+    /// The friends link. `verified` is false when it could not be confirmed to open in time.
+    Ready { link: String, verified: bool },
+}
+
+/// Why cloudflared stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TunnelEnd {
+    /// It had given a link, which no longer works.
+    Closed,
+    /// No link: Cloudflare limits how many quick tunnels one address may create in a while.
+    /// With the seconds left until it allows a new one, when Cloudflare says.
+    RateLimited(Option<u64>),
+    /// No link, with cloudflared's own last error.
+    Failed(String),
+}
+
+/// How often and how long a new link is checked before it is shown anyway (2 s x 75 = 150 s).
+/// Cloudflare usually makes a quick tunnel reachable within a minute but has taken 90 seconds.
+const LINK_CHECK_PAUSE: Duration = Duration::from_secs(2);
+const LINK_CHECK_TRIES: usize = 75;
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// Runs a Cloudflare quick tunnel to the page. `on_event` hears `Checking` and then `Ready`
+/// with the full friends link; `on_closed` hears why if cloudflared stops (and nothing is
+/// announced after that). None means cloudflared is missing.
 pub fn start_tunnel(
     port: u16,
     key: &str,
-    on_link: impl Fn(String) + Send + 'static,
-    on_closed: impl FnOnce() + Send + 'static,
+    on_event: impl Fn(TunnelEvent) + Send + 'static,
+    on_closed: impl FnOnce(TunnelEnd) + Send + 'static,
 ) -> Option<Child> {
     let mut child = hidden(
         Command::new(find_cloudflared()?)
-            .args(["tunnel", "--url", &format!("http://127.0.0.1:{port}")])
+            .args(["tunnel", "--no-autoupdate", "--url", &format!("http://127.0.0.1:{port}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped()),
@@ -870,23 +897,190 @@ pub fn start_tunnel(
     close_with_this_process(&child);
     let stderr = child.stderr.take()?;
     let key = key.to_string();
+    // Set (under the lock) when cloudflared stops, so no event is sent after `on_closed`.
+    let closed = Arc::new(Mutex::new(false));
+    let mut on_event = Some(on_event);
     thread::spawn(move || {
         let mut reader = BufReader::new(stderr);
         let mut line = Vec::new();
-        let mut announced = false;
+        let mut last_error = None;
         // Keep draining after the link is found so cloudflared never blocks on a full pipe.
         while matches!(reader.read_until(b'\n', &mut line), Ok(read) if read > 0) {
-            if !announced {
-                if let Some(base) = tunnel_link(&String::from_utf8_lossy(&line)) {
-                    on_link(format!("{base}/#{key}"));
-                    announced = true;
+            let text = String::from_utf8_lossy(&line);
+            last_error = log_error(&text).or(last_error);
+            if let Some(base) = tunnel_link(&text) {
+                if let Some(on_event) = on_event.take() {
+                    announce_when_reachable(base, key.clone(), Arc::clone(&closed), on_event);
                 }
             }
             line.clear();
         }
-        on_closed();
+        // `on_event` is still here only when no link was ever found.
+        let end = match on_event {
+            None => TunnelEnd::Closed,
+            Some(_) => match why_no_link(last_error) {
+                TunnelEnd::RateLimited(_) => TunnelEnd::RateLimited(limit_seconds_left()),
+                other => other,
+            },
+        };
+        let mut closed = closed.lock().unwrap();
+        *closed = true;
+        on_closed(end);
     });
     Some(child)
+}
+
+/// The error in a cloudflared log line, without its timestamp. The line that ends a failed
+/// start has no level at all ("quick tunnel provisioning failed with status 429: ...").
+fn log_error(line: &str) -> Option<String> {
+    let line = line.trim();
+    let text = match line.split_once(" ERR ") {
+        Some((_, text)) => text.trim(),
+        None if [" INF ", " WRN ", " DBG "].iter().any(|level| line.contains(level)) => return None,
+        None => line,
+    };
+    (!text.is_empty()).then(|| text.chars().take(160).collect())
+}
+
+fn why_no_link(last_error: Option<String>) -> TunnelEnd {
+    match last_error {
+        Some(error) if ["status 429", "error code: 1015", "Too Many Requests"].iter().any(|sign| error.contains(sign)) => {
+            TunnelEnd::RateLimited(None)
+        }
+        Some(error) => TunnelEnd::Failed(error),
+        None => TunnelEnd::Failed("cloudflared stopped".into()),
+    }
+}
+
+/// Asks Cloudflare how long the limit still lasts. Only a POST creates a tunnel; this GET is
+/// refused like any other request while the limit is on, and does not make it longer.
+fn limit_seconds_left() -> Option<u64> {
+    retry_after(&curl_output(&["--dump-header", "-", "--output", NULL_DEVICE, "https://api.trycloudflare.com/tunnel"])?)
+}
+
+/// The seconds in a Retry-After response header (its other form, a date, is not used here).
+fn retry_after(headers: &str) -> Option<u64> {
+    headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim().eq_ignore_ascii_case("retry-after").then(|| value.trim().parse().ok())?
+    })
+}
+
+/// Says the link is being checked, waits until it really opens, then hands it over.
+///
+/// cloudflared prints the link before Cloudflare routes it: for a few seconds up to over a
+/// minute, opening it gives "server not found" or Cloudflare's error 1033 (HTTP 530), and DNS
+/// servers may keep answering "no such name" for another minute (the domain's negative-cache
+/// time). Friends who got the link right away saw it as broken, so it is shown once it works.
+fn announce_when_reachable(
+    base: String,
+    key: String,
+    closed: Arc<Mutex<bool>>,
+    on_event: impl Fn(TunnelEvent) + Send + 'static,
+) {
+    thread::spawn(move || {
+        {
+            let closed = closed.lock().unwrap();
+            if *closed {
+                return;
+            }
+            on_event(TunnelEvent::Checking);
+        }
+        let host = base.trim_start_matches("https://");
+        let verified = wait_for_link(host, || *closed.lock().unwrap());
+        let closed = closed.lock().unwrap();
+        if !*closed {
+            on_event(TunnelEvent::Ready { link: format!("{base}/#{key}"), verified });
+        }
+    });
+}
+
+/// True once the link has opened twice in a row; false when it could not be checked or
+/// did not open within the time limit.
+fn wait_for_link(host: &str, gone: impl Fn() -> bool) -> bool {
+    // Cloudflare's edge, found through a name that always exists. Looking up the new name here
+    // would leave exactly the "no such name" answer this check is meant to keep out of caches.
+    let edge = std::net::ToSocketAddrs::to_socket_addrs(&("trycloudflare.com", 443))
+        .ok()
+        .and_then(|mut addresses| addresses.find(|address| address.is_ipv4()))
+        .map(|address| address.ip().to_string());
+    let Some(edge) = edge else { return false };
+    if curl_output(&["--version"]).is_none() {
+        return false;
+    }
+    // cloudflared registers its connection just after printing the link.
+    thread::sleep(LINK_CHECK_PAUSE);
+    poll_until_stable(|| link_opens(host, &edge), gone, LINK_CHECK_TRIES, LINK_CHECK_PAUSE) == Readiness::Ready
+}
+
+/// A request through Cloudflare reaches this app (only the app answers /icon.png with 200),
+/// and public DNS (1.1.1.1, over HTTPS) knows the name. A network that blocks 1.1.1.1 does
+/// not hold the link back: only a clear "no such name" does.
+fn link_opens(host: &str, edge: &str) -> bool {
+    let web = curl_output(&[
+        "--output",
+        NULL_DEVICE,
+        "--write-out",
+        "%{http_code}",
+        "--resolve",
+        &format!("{host}:443:{edge}"),
+        &format!("https://{host}/icon.png"),
+    ]);
+    if web.as_deref() != Some("200") {
+        return false;
+    }
+    let dns = curl_output(&["--header", "accept: application/dns-json", &format!("https://1.1.1.1/dns-query?name={host}&type=A")]);
+    dns.as_deref().and_then(dns_has_answer) != Some(false)
+}
+
+/// What curl printed, or None when curl could not be run. curl ships with Windows 10 and 11.
+fn curl_output(args: &[&str]) -> Option<String> {
+    let mut command = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    command.args(["--silent", "--max-time", "5"]);
+    if cfg!(windows) {
+        // Windows' curl checks certificate revocation online, which some networks block.
+        command.arg("--ssl-no-revoke");
+    }
+    command.args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    let output = hidden(&mut command).output().ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// What 1.1.1.1's JSON reply says about a name: Some(true) it has an address, Some(false)
+/// "no such name" or no address yet, None when the reply is not a usable answer.
+fn dns_has_answer(reply: &str) -> Option<bool> {
+    let reply: Value = serde_json::from_str(reply).ok()?;
+    match reply["Status"].as_i64()? {
+        0 => Some(reply["Answer"].as_array().is_some_and(|answers| !answers.is_empty())),
+        3 => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Readiness {
+    Ready,
+    Gone,
+    TimedOut,
+}
+
+/// Runs `check` up to `tries` times, `pause` apart, until it passes twice in a row (Ready)
+/// or `gone` turns true (Gone).
+fn poll_until_stable(mut check: impl FnMut() -> bool, gone: impl Fn() -> bool, tries: usize, pause: Duration) -> Readiness {
+    let mut passes = 0;
+    for attempt in 0..tries {
+        if attempt > 0 {
+            thread::sleep(pause);
+        }
+        if gone() {
+            return Readiness::Gone;
+        }
+        passes = if check() { passes + 1 } else { 0 };
+        if passes == 2 {
+            return Readiness::Ready;
+        }
+    }
+    if gone() { Readiness::Gone } else { Readiness::TimedOut }
 }
 
 pub fn copy_to_clipboard(text: &str) -> bool {
@@ -965,6 +1159,79 @@ mod tests {
     fn tunnel_link_finds_the_quick_tunnel() {
         let line = "INF |  https://quiet-lake-1234.trycloudflare.com  |";
         assert_eq!(tunnel_link(line).as_deref(), Some("https://quiet-lake-1234.trycloudflare.com"));
+    }
+
+    #[test]
+    fn a_failed_start_says_why() {
+        let why = |lines: &[&str]| {
+            why_no_link(lines.iter().fold(None, |last, line| log_error(line).or(last)))
+        };
+        let requesting = "2026-12-24T13:53:23Z INF Requesting new quick Tunnel on trycloudflare.com...\n";
+        assert_eq!(
+            why(&[requesting, "quick tunnel provisioning failed with status 429: error code: 1015\n", "\n"]),
+            TunnelEnd::RateLimited(None)
+        );
+        assert_eq!(
+            why(&[requesting, "2026-12-24T13:53:25Z ERR failed to request quick Tunnel: no such host\n"]),
+            TunnelEnd::Failed("failed to request quick Tunnel: no such host".into())
+        );
+        assert_eq!(why(&[requesting]), TunnelEnd::Failed("cloudflared stopped".into()));
+    }
+
+    #[test]
+    fn retry_after_is_read_from_the_headers() {
+        let limited = "HTTP/1.1 429 Too Many Requests\r\nDate: Thu, 24 Dec 2026 14:37:27 GMT\r\nRetry-After: 515\r\n\r\n";
+        assert_eq!(retry_after(limited), Some(515));
+        assert_eq!(retry_after("HTTP/2 429\r\nretry-after: 7\r\n"), Some(7));
+        assert_eq!(retry_after("HTTP/2 405\r\ndate: now\r\n"), None);
+        assert_eq!(retry_after("retry-after: Thu, 24 Dec 2026 14:46:00 GMT\r\n"), None);
+    }
+
+    #[test]
+    fn dns_answer_tells_found_missing_and_unknown_apart() {
+        let found = r#"{"Status":0,"Answer":[{"name":"a.trycloudflare.com","type":1,"data":"104.16.230.132"}]}"#;
+        let missing = r#"{"Status":3,"Authority":[{"name":"trycloudflare.com","type":6}]}"#;
+        let empty = r#"{"Status":0}"#;
+        assert_eq!(dns_has_answer(found), Some(true));
+        assert_eq!(dns_has_answer(missing), Some(false));
+        assert_eq!(dns_has_answer(empty), Some(false));
+        assert_eq!(dns_has_answer(""), None);
+        assert_eq!(dns_has_answer(r#"{"Status":2}"#), None);
+    }
+
+    #[test]
+    fn link_is_ready_only_after_two_passes_in_a_row() {
+        let mut answers = [false, true, false, true, true, true].into_iter();
+        let mut calls = 0;
+        let result = poll_until_stable(
+            || {
+                calls += 1;
+                answers.next().unwrap()
+            },
+            || false,
+            10,
+            Duration::ZERO,
+        );
+        assert_eq!(result, Readiness::Ready);
+        assert_eq!(calls, 5);
+    }
+
+    #[test]
+    fn link_check_stops_when_the_tunnel_closes_or_time_runs_out() {
+        let mut calls = 0;
+        let gone = poll_until_stable(|| true, || true, 10, Duration::ZERO);
+        assert_eq!(gone, Readiness::Gone);
+        let timed_out = poll_until_stable(
+            || {
+                calls += 1;
+                false
+            },
+            || false,
+            4,
+            Duration::ZERO,
+        );
+        assert_eq!(timed_out, Readiness::TimedOut);
+        assert_eq!(calls, 4);
     }
 
     #[test]

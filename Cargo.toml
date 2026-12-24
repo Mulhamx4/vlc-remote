@@ -1,6 +1,6 @@
 [package]
 name = "vlc-remote"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 description = "A tiny web page that lets friends play / pause / seek the VLC on this PC"
 

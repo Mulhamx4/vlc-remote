@@ -345,6 +345,8 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       status_starting: "جاري التشغيل…", status_ready: "شغّال", status_error: "متوقف",
       link_title: "رابط الشباب", copy: "نسخ",
       tunnel_starting: "جاري تجهيز الرابط العام…",
+      tunnel_checking: "Cloudflare يجهّز الرابط، وغالباً ياخذ أقل من دقيقة. بيطلع هنا وينسخ لك أول ما يفتح فعلاً.",
+      tunnel_ready_unverified: "هذا الرابط، بس ما قدرت أتأكد إنه يفتح. إذا طلع للشباب خطأ، خلهم يجربون بعد دقيقة.",
       tunnel_ready_copied: "الرابط جاهز وانسخ للحافظة. الصقه للشباب في ديسكورد.",
       tunnel_ready: "الرابط جاهز. اضغط نسخ وأرسله للشباب.",
       tunnel_missing: "الرابط العام يحتاج برنامج cloudflared من Cloudflare، وهو مو موجود. البرنامج ينزّله لك (حوالي 50 ميجا) ويتأكد إنه موقّع من Cloudflare.",
@@ -354,7 +356,11 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       tunnel_install_failed: "ما قدرت أثبّت cloudflared: {detail}", retry: "حاول مرة ثانية",
       tunnel_installed: "انثبت cloudflared. شغّل البرنامج بدون --no-tunnel عشان الرابط العام.",
       tunnel_off: "الرابط العام مطفي، والصفحة تشتغل على جهازك بس.",
-      tunnel_closed: "انقطع النفق والرابط ما عاد يشتغل. أعد تشغيل البرنامج عشان رابط جديد.",
+      tunnel_closed: "انقطع النفق والرابط ما عاد يشتغل. اطلب رابط جديد وأرسله للشباب.", new_link: "رابط جديد",
+      tunnel_limited: "Cloudflare موقف الروابط الجديدة من شبكتك مؤقتاً لأن الطلبات كثرت. انتظر شوي وبعدها حاول مرة ثانية. ما يحتاج تعيد تشغيل البرنامج.",
+      tunnel_limited_wait: "Cloudflare موقف الروابط الجديدة من شبكتك مؤقتاً لأن الطلبات كثرت. باقي {time} وبعدها تقدر تطلب رابط جديد من هنا.",
+      tunnel_limit_over: "انتهى الحظر المؤقت، وتقدر تطلب رابط جديد الحين.",
+      tunnel_failed: "ما قدر cloudflared يفتح رابط عام: {detail}",
       copied_ok: "تم نسخ الرابط.", copied_fail: "ما قدرت أنسخ الرابط. حدده وانسخه بنفسك.",
       player_system: "أي مشغل",
       system_hint: "يتحكم بالمشغل اللي يطلع في ويندوز لما تضغط أزرار الصوت: يوتيوب في المتصفح، سبوتيفاي، نتفلكس وغيرها. الصوت يتغير من صوت البرنامج نفسه في ويندوز.",
@@ -400,6 +406,8 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       status_starting: "Starting…", status_ready: "Running", status_error: "Stopped",
       link_title: "Friends link", copy: "Copy",
       tunnel_starting: "Preparing the public link…",
+      tunnel_checking: "Cloudflare is getting the link ready; this usually takes under a minute. It shows up here and is copied as soon as it really opens.",
+      tunnel_ready_unverified: "Here's the link, but I couldn't confirm it opens yet. If your friends get an error, have them try again in a minute.",
       tunnel_ready_copied: "The link is ready and copied. Paste it to your friends on Discord.",
       tunnel_ready: "The link is ready. Press Copy and send it to your friends.",
       tunnel_missing: "The public link needs Cloudflare's cloudflared, which isn't installed. The app can download it (about 50 MB) and check that it's signed by Cloudflare.",
@@ -409,7 +417,11 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
       tunnel_install_failed: "Couldn't install cloudflared: {detail}", retry: "Try again",
       tunnel_installed: "cloudflared is installed. Run the app without --no-tunnel for the public link.",
       tunnel_off: "The public link is off; the page works on this PC only.",
-      tunnel_closed: "The tunnel closed and the link stopped working. Restart the app for a new one.",
+      tunnel_closed: "The tunnel closed and the link stopped working. Get a new link and send it to your friends.", new_link: "New link",
+      tunnel_limited: "Cloudflare is limiting new links from your network for now because there were many requests. Wait a while, then try again. There's no need to restart the app.",
+      tunnel_limited_wait: "Cloudflare is limiting new links from your network for now because there were many requests. {time} left, then you can get a new link here.",
+      tunnel_limit_over: "The limit is over. You can get a new link now.",
+      tunnel_failed: "cloudflared couldn't open a public link: {detail}",
       copied_ok: "Link copied.", copied_fail: "Couldn't copy the link. Select it and copy it yourself.",
       player_system: "Any player",
       system_hint: "Controls the player Windows shows when you press the volume keys: YouTube in a browser, Spotify, Netflix and more. Volume changes that app's own volume in Windows.",
@@ -508,6 +520,7 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
 
   // ---- main window -------------------------------------------------------------------
   let statusState = "starting";
+  let limitTimer;
   let player = "system";
   let vlcInstalled = true;
   let lastTunnel = null;
@@ -604,14 +617,18 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
     },
     tunnel(state) {
       lastTunnel = state;
+      clearTimeout(limitTimer);
       const el = $("#tunnel-note");
       $("#copy").disabled = state.state !== "ready";
       if (state.state !== "ready") $("#link").textContent = "—";
       const install = { label: t("install_cloudflared"), onClick: () => send("installTunnel"), accent: true };
+      const again = { label: t("retry"), onClick: () => send("retryTunnel"), accent: true };
       switch (state.state) {
         case "starting": return note(el, "info", t("tunnel_starting"));
+        case "checking": return note(el, "info", t("tunnel_checking"));
         case "ready":
           $("#link").textContent = state.link;
+          if (state.verified === false) return note(el, "warn", t("tunnel_ready_unverified"));
           return note(el, "ok", t(state.copied ? "tunnel_ready_copied" : "tunnel_ready"));
         case "missing":
           return document.documentElement.dataset.platform === "windows"
@@ -623,7 +640,17 @@ footer { display: flex; gap: 4px; flex-wrap: wrap; }
           return note(el, "err", t("tunnel_install_failed", state), { buttons: [{ ...install, label: t("retry") }] });
         case "installed": return note(el, "ok", t("tunnel_installed"));
         case "off": return note(el, "info", t("tunnel_off"));
-        case "closed": return note(el, "err", t("tunnel_closed"));
+        case "closed": return note(el, "err", t("tunnel_closed"), { buttons: [{ ...again, label: t("new_link") }] });
+        case "limited": {
+          if (!state.seconds) return note(el, "warn", t("tunnel_limited"), { buttons: [again] });
+          // Kept on the state, so showing it again (after a language change) does not restart it.
+          state.until ??= Date.now() + state.seconds * 1000;
+          const left = Math.ceil((state.until - Date.now()) / 1000);
+          if (left <= 0) return note(el, "ok", t("tunnel_limit_over"), { buttons: [{ ...again, label: t("new_link") }] });
+          limitTimer = setTimeout(() => app.tunnel(state), 1000);
+          return note(el, "warn", t("tunnel_limited_wait", { time: fmt(left) }));
+        }
+        case "failed": return note(el, "err", t("tunnel_failed", state), { buttons: [again] });
       }
     },
     copied(ok) {

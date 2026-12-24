@@ -477,6 +477,7 @@ fn on_message(app: &Arc<App>, body: &str) {
             }
         }
         "installTunnel" => install_tunnel(app),
+        "retryTunnel" => retry_tunnel(app),
         "installVlc" => install_vlc(app),
         "openVlcWebsite" => remote::open_url(VLC_WEBSITE),
         "openSettings" => {
@@ -638,20 +639,39 @@ fn install_tunnel(app: &Arc<App>) {
     });
 }
 
+/// The "new link" button after the tunnel closed or could not start. Ignored while one runs.
+fn retry_tunnel(app: &Arc<App>) {
+    let running =
+        app.tunnel.lock().unwrap().as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+    if !running && !app.options.no_tunnel {
+        start_tunnel(app, &app.config());
+    }
+}
+
 fn start_tunnel(app: &Arc<App>, config: &Config) {
     app.call("tunnel", json!({"state": "starting"}));
     let link_app = Arc::clone(app);
-    let on_link = move |link: String| {
-        let copied = remote::copy_to_clipboard(&link);
-        *link_app.link.lock().unwrap() = Some(link.clone());
-        link_app.call("tunnel", json!({"state": "ready", "link": link, "copied": copied}));
+    let on_event = move |event: remote::TunnelEvent| match event {
+        remote::TunnelEvent::Checking => link_app.call("tunnel", json!({"state": "checking"})),
+        remote::TunnelEvent::Ready { link, verified } => {
+            let copied = remote::copy_to_clipboard(&link);
+            *link_app.link.lock().unwrap() = Some(link.clone());
+            link_app.call("tunnel", json!({"state": "ready", "link": link, "copied": copied, "verified": verified}));
+        }
     };
     let closed_app = Arc::clone(app);
-    let on_closed = move || {
+    let on_closed = move |end: remote::TunnelEnd| {
         *closed_app.link.lock().unwrap() = None;
-        closed_app.call("tunnel", json!({"state": "closed"}));
+        closed_app.call(
+            "tunnel",
+            match end {
+                remote::TunnelEnd::Closed => json!({"state": "closed"}),
+                remote::TunnelEnd::RateLimited(seconds) => json!({"state": "limited", "seconds": seconds}),
+                remote::TunnelEnd::Failed(detail) => json!({"state": "failed", "detail": detail}),
+            },
+        );
     };
-    match remote::start_tunnel(config.port, &config.access_key, on_link, on_closed) {
+    match remote::start_tunnel(config.port, &config.access_key, on_event, on_closed) {
         Some(child) => *app.tunnel.lock().unwrap() = Some(child),
         None => app.call("tunnel", json!({"state": "missing", "hint": remote::install_hint()})),
     }
